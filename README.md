@@ -23,7 +23,7 @@ Servers are only started when their binary is found on `PATH` (including `~/.loc
 | `gopls` | `gopls` | `.go` | `go.work` / `go.mod` |
 | `vtsls` | `vtsls` | `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs` | Preferred over `typescript-language-server` |
 | `typescript-language-server` | `typescript-language-server` | `.ts`, `.tsx`, `.js`, `.jsx`, ... | Fallback if `vtsls` is absent |
-| `jdtls` | `jdtls` | `.java` | Isolates `-data` under plugin storage per workspace; disables automatic `-sources.jar` downloads by default |
+| `jdtls` | `jdtls` | `.java` | Isolates `-data` under plugin storage per workspace; disables automatic `-sources.jar` downloads by default; prefers workspace `.java` sources over compiled `.class` / `jdt://` definitions when unambiguously matched |
 | `yaml-language-server` | `yaml-language-server` | `.yaml`, `.yml` | Validation & hover |
 | `rust-analyzer` | `rust-analyzer` | `.rs` | `Cargo.toml` / `rust-project.json` |
 | `basedpyright` | `basedpyright-langserver` | `.py`, `.pyi` | Preferred over `pyright` |

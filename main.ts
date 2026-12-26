@@ -11,6 +11,7 @@ import {
   formatWorkspaceSymbols,
   handleWorkspaceEdit,
 } from './format.ts';
+import { resolveJdtlsDefinitionResult } from './jdtls-source.ts';
 import { LspManager } from './manager.ts';
 import type {
   Logger,
@@ -461,26 +462,50 @@ export async function activate(context: any) {
 
       switch (params.action) {
         case 'definition': {
-          const res = await client.sendRequest<LspLocation | LspLocation[] | LspLocationLink[] | null>(
+          const reqParams = { textDocument: { uri }, position };
+          let res = await client.sendRequest<LspLocation | LspLocation[] | LspLocationLink[] | null>(
             'textDocument/definition',
-            { textDocument: { uri }, position },
+            reqParams,
           );
+          if (client.preset.id === 'jdtls') {
+            res = await resolveJdtlsDefinitionResult(client, 'textDocument/definition', reqParams, res, workspaceRoot);
+          }
           return formatLocations(res, workspaceRoot, maxResults, 'No definition found.');
         }
 
         case 'type_definition': {
-          const res = await client.sendRequest<LspLocation | LspLocation[] | LspLocationLink[] | null>(
+          const reqParams = { textDocument: { uri }, position };
+          let res = await client.sendRequest<LspLocation | LspLocation[] | LspLocationLink[] | null>(
             'textDocument/typeDefinition',
-            { textDocument: { uri }, position },
+            reqParams,
           );
+          if (client.preset.id === 'jdtls') {
+            res = await resolveJdtlsDefinitionResult(
+              client,
+              'textDocument/typeDefinition',
+              reqParams,
+              res,
+              workspaceRoot,
+            );
+          }
           return formatLocations(res, workspaceRoot, maxResults, 'No type definition found.');
         }
 
         case 'implementation': {
-          const res = await client.sendRequest<LspLocation | LspLocation[] | LspLocationLink[] | null>(
+          const reqParams = { textDocument: { uri }, position };
+          let res = await client.sendRequest<LspLocation | LspLocation[] | LspLocationLink[] | null>(
             'textDocument/implementation',
-            { textDocument: { uri }, position },
+            reqParams,
           );
+          if (client.preset.id === 'jdtls') {
+            res = await resolveJdtlsDefinitionResult(
+              client,
+              'textDocument/implementation',
+              reqParams,
+              res,
+              workspaceRoot,
+            );
+          }
           return formatLocations(res, workspaceRoot, maxResults, 'No implementation found.');
         }
 
