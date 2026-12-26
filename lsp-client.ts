@@ -697,9 +697,19 @@ export class LspClient {
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
+        if (method === 'initialize') {
+          reject(
+            new Error(
+              `LSP ${this.preset.id} initialize handshake timed out after ${timeoutMs}ms (server process stopped; retry or increase initTimeoutMs in plugin settings)`,
+            ),
+          );
+          return;
+        }
         const progress = this.getProgressSummary();
         const hint =
-          this.isBusy || (this.serverStatus && this.serverStatus !== 'ready' && this.serverStatus !== 'ServiceReady')
+          this.initialized &&
+          this.isAlive &&
+          (this.isBusy || (this.serverStatus && this.serverStatus !== 'ready' && this.serverStatus !== 'ServiceReady'))
             ? ` [server state: ${progress}; still indexing/importing in background — retry once ready or check action='status']`
             : '';
         reject(new Error(`LSP ${this.preset.id} request '${method}' timed out after ${timeoutMs}ms${hint}`));

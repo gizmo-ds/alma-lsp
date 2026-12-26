@@ -85,6 +85,26 @@ function startIndexingSequence() {
       });
     }, cfg.indexDelayMs || 300);
   } else if (cfg.mode === 'jdtls') {
+    if (cfg.serviceReadyWhileIndexing) {
+      send({
+        jsonrpc: '2.0',
+        method: 'language/status',
+        params: { type: 'ServiceReady', message: 'ServiceReady' },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: '$/progress',
+        params: { token: 'idx-7', value: { kind: 'begin', title: 'Indexing', message: 'Building index', percentage: 7 } },
+      });
+      setTimeout(() => {
+        send({
+          jsonrpc: '2.0',
+          method: '$/progress',
+          params: { token: 'idx-7', value: { kind: 'end', message: 'Done' } },
+        });
+      }, cfg.indexDelayMs || 500);
+      return;
+    }
     send({
       jsonrpc: '2.0',
       method: 'language/status',
@@ -362,7 +382,16 @@ describe('initialize timeout, indexing readiness wait, and wait_for_ready', () =
       });
       const manager = new LspManager(() => cfg, storage, silentLogger);
       try {
-        await assert.rejects(() => manager.getClientForFile(javaFile), /initialize.*timed out after 120ms/);
+        await assert.rejects(
+          () => manager.getClientForFile(javaFile),
+          (err: unknown) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            assert.match(msg, /initialize handshake timed out after 120ms/i);
+            assert.match(msg, /server process stopped/i);
+            assert.doesNotMatch(msg, /still indexing|in background/i);
+            return true;
+          },
+        );
         const stats = manager.getServerPoolStats('jdtls')!;
         assert.equal(stats.occupied, 0, 'pool slot must be released after initialize timeout');
       } finally {
@@ -534,6 +563,57 @@ describe('initialize timeout, indexing readiness wait, and wait_for_ready', () =
       assert.match(r2, /exited while waiting for readiness/i);
     } finally {
       await pCrash.dispose();
+    }
+
+    // 4. jdtls ServiceReady combined with active 7% progress must stay busy/waiting until progress finishes
+    const hServiceReadyBusy = createPluginHarness(
+      {
+        indexingWaitTimeoutMs: 120,
+        servers: {
+          jdtls: {
+            command: process.execPath,
+            args: [
+              mockScript,
+              JSON.stringify({
+                mode: 'jdtls',
+                serviceReadyWhileIndexing: true,
+                indexDelayMs: 450,
+                startIndexingOnInit: true,
+              }),
+            ],
+          },
+        },
+      },
+      storage,
+    );
+    const pServiceReadyBusy = await activate(hServiceReadyBusy.context);
+    try {
+      const busyMsg: string = await hServiceReadyBusy.getTool().execute({
+        action: 'definition',
+        file: javaFile,
+        line: 1,
+        column: 1,
+      });
+      assert.match(busyMsg, /still indexing\/importing/i);
+      assert.match(busyMsg, /ServiceReady/);
+      assert.match(busyMsg, /7%/);
+
+      const readyMsg: string = await hServiceReadyBusy.getTool().execute({
+        action: 'wait_for_ready',
+        file: javaFile,
+        timeout_ms: 3000,
+      });
+      assert.match(readyMsg, /LSP jdtls is ready/);
+
+      const defRes: string = await hServiceReadyBusy.getTool().execute({
+        action: 'definition',
+        file: javaFile,
+        line: 1,
+        column: 1,
+      });
+      assert.match(defRes, /Main\.java:1:1/);
+    } finally {
+      await pServiceReadyBusy.dispose();
       await fs.rm(tmpRoot, { recursive: true, force: true });
     }
   });
