@@ -1,0 +1,645 @@
+import * as assert from 'node:assert/strict';
+import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { describe, it } from 'node:test';
+import { LspClient } from '../lsp-client.ts';
+import { activate } from '../main.ts';
+import { LspManager } from '../manager.ts';
+import { buildEnrichedPath, resolveExecutable } from '../servers.ts';
+import type { PluginConfig, ServerPreset } from '../types.ts';
+
+function delay(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+function makeConfig(overrides: Partial<PluginConfig> = {}): PluginConfig {
+  return {
+    enabled: true,
+    autoDiagnostics: true,
+    autoDiagnosticsTimeoutMs: 2500,
+    autoDiagnosticsDebounceMs: 80,
+    autoDiagnosticsSeverity: 'warning',
+    requestTimeoutMs: 15000,
+    initTimeoutMs: 60000,
+    indexingWaitTimeoutMs: 30000,
+    idleTimeoutMs: 600000,
+    injectSystemPrompt: true,
+    jdtlsMaxInstances: 2,
+    jdtlsMaxHeap: '',
+    jdtlsPath: '',
+    goplsPath: '',
+    vtslsPath: '',
+    typescriptLanguageServerPath: '',
+    yamlLanguageServerPath: '',
+    rustAnalyzerPath: '',
+    basedpyrightPath: '',
+    pyrightPath: '',
+    clangdPath: '',
+    luaLanguageServerPath: '',
+    servers: {},
+    ...overrides,
+  };
+}
+
+const silentLogger = { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} };
+
+/**
+ * Tiny zero-dependency mock LSP server written to a temp .mjs file and executed via process.execPath.
+ * Behavior is controlled via CLI JSON config in process.argv[2].
+ */
+const MOCK_LSP_SOURCE = `
+const cfg = JSON.parse(process.argv[2] || '{}');
+let buf = Buffer.alloc(0);
+const docs = new Map();
+
+function send(msg) {
+  const body = Buffer.from(JSON.stringify(msg), 'utf8');
+  const header = Buffer.from('Content-Length: ' + body.length + '\\r\\n\\r\\n', 'ascii');
+  process.stdout.write(Buffer.concat([header, body]));
+}
+
+function startIndexingSequence() {
+  if (cfg.mode === 'progress') {
+    send({
+      jsonrpc: '2.0',
+      method: '$/progress',
+      params: { token: 'idx-1', value: { kind: 'begin', title: 'Indexing workspace', percentage: 10 } },
+    });
+    if (cfg.crashAfterMs) {
+      setTimeout(() => process.exit(2), cfg.crashAfterMs);
+      return;
+    }
+    setTimeout(() => {
+      send({
+        jsonrpc: '2.0',
+        method: '$/progress',
+        params: { token: 'idx-1', value: { kind: 'report', message: 'Scanning files', percentage: 55 } },
+      });
+    }, Math.max(10, Math.floor((cfg.indexDelayMs || 300) / 2)));
+    setTimeout(() => {
+      send({
+        jsonrpc: '2.0',
+        method: '$/progress',
+        params: { token: 'idx-1', value: { kind: 'end', message: 'Done' } },
+      });
+    }, cfg.indexDelayMs || 300);
+  } else if (cfg.mode === 'jdtls') {
+    send({
+      jsonrpc: '2.0',
+      method: 'language/status',
+      params: { type: 'Starting', message: 'Importing Gradle project' },
+    });
+    send({
+      jsonrpc: '2.0',
+      method: 'language/progressReport',
+      params: { id: 'imp-1', task: 'Import', status: 'Refreshing classpath', totalWork: 100, workDone: 40, complete: false },
+    });
+    if (cfg.errorAfterMs) {
+      setTimeout(() => {
+        send({
+          jsonrpc: '2.0',
+          method: 'language/status',
+          params: { type: 'Error', message: 'Gradle import failed: missing SDK' },
+        });
+      }, cfg.errorAfterMs);
+      return;
+    }
+    setTimeout(() => {
+      send({
+        jsonrpc: '2.0',
+        method: 'language/progressReport',
+        params: { id: 'imp-1', task: 'Import', complete: true },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'language/status',
+        params: { type: 'ServiceReady', message: 'ServiceReady' },
+      });
+    }, cfg.indexDelayMs || 300);
+  }
+}
+
+function publishDiagFor(uri, text) {
+  const diags = [];
+  if (typeof text === 'string' && text.includes('DIAG_ERROR')) {
+    diags.push({
+      range: { start: { line: 0, character: 0 }, end: { line: 0, character: 10 } },
+      severity: 1,
+      source: 'mock-lsp',
+      message: 'Synthetic error from synced content',
+    });
+  }
+  send({
+    jsonrpc: '2.0',
+    method: 'textDocument/publishDiagnostics',
+    params: { uri, diagnostics: diags },
+  });
+}
+
+function handle(msg) {
+  if (msg.method === 'initialize') {
+    const reply = () => {
+      if (cfg.startIndexingOnInit) {
+        startIndexingSequence();
+      }
+      send({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          capabilities: {
+            textDocumentSync: 1,
+            definitionProvider: true,
+            hoverProvider: true,
+          },
+        },
+      });
+    };
+    if (cfg.initDelayMs) {
+      setTimeout(reply, cfg.initDelayMs);
+    } else {
+      reply();
+    }
+    return;
+  }
+
+  if (msg.method === 'initialized') {
+    if (!cfg.startIndexingOnInit) {
+      startIndexingSequence();
+    }
+    return;
+  }
+
+  if (msg.method === 'textDocument/didOpen') {
+    const td = msg.params.textDocument;
+    docs.set(td.uri, td.text);
+    publishDiagFor(td.uri, td.text);
+    return;
+  }
+
+  if (msg.method === 'textDocument/didChange') {
+    const uri = msg.params.textDocument.uri;
+    const text = msg.params.contentChanges?.[0]?.text ?? '';
+    docs.set(uri, text);
+    publishDiagFor(uri, text);
+    return;
+  }
+
+  if (msg.method === 'textDocument/didSave') {
+    const uri = msg.params.textDocument.uri;
+    const text = msg.params.text ?? docs.get(uri) ?? '';
+    docs.set(uri, text);
+    publishDiagFor(uri, text);
+    return;
+  }
+
+  if (msg.method === 'textDocument/definition') {
+    const uri = msg.params.textDocument.uri;
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: [
+        {
+          uri,
+          range: { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } },
+        },
+      ],
+    });
+    return;
+  }
+
+  if (msg.method === 'shutdown') {
+    send({ jsonrpc: '2.0', id: msg.id, result: null });
+    return;
+  }
+
+  if (msg.method === 'exit') {
+    process.exit(0);
+  }
+}
+
+process.stdin.on('data', (chunk) => {
+  buf = Buffer.concat([buf, chunk]);
+  while (true) {
+    const idx = buf.indexOf('\\r\\n\\r\\n');
+    if (idx === -1) return;
+    const header = buf.subarray(0, idx).toString('ascii');
+    const m = /Content-Length:\\s*(\\d+)/i.exec(header);
+    if (!m) {
+      buf = buf.subarray(idx + 4);
+      continue;
+    }
+    const len = parseInt(m[1], 10);
+    const end = idx + 4 + len;
+    if (buf.length < end) return;
+    const body = buf.subarray(idx + 4, end).toString('utf8');
+    buf = buf.subarray(end);
+    handle(JSON.parse(body));
+  }
+});
+`;
+
+async function createMockLspScript(dir: string): Promise<string> {
+  const scriptPath = path.join(dir, 'mock-lsp.mjs');
+  await fs.writeFile(scriptPath, MOCK_LSP_SOURCE, 'utf8');
+  return scriptPath;
+}
+
+function createPluginHarness(settingsMap: Record<string, unknown>, storagePath: string) {
+  let registeredTool: any = null;
+  const hooks = new Map<string, Array<(input: any, output: any) => Promise<void>>>();
+
+  const context = {
+    logger: silentLogger,
+    storagePath,
+    settings: {
+      get: (key: string, fallback?: unknown) => (key in settingsMap ? settingsMap[key] : fallback),
+    },
+    tools: {
+      register: (_id: string, def: any) => {
+        registeredTool = def;
+        return { dispose: () => {} };
+      },
+    },
+    events: {
+      on: (event: string, fn: (input: any, output: any) => Promise<void>) => {
+        const list = hooks.get(event) ?? [];
+        list.push(fn);
+        hooks.set(event, list);
+        return { dispose: () => {} };
+      },
+    },
+    commands: {
+      register: () => ({ dispose: () => {} }),
+    },
+    ui: {
+      showNotification: () => {},
+    },
+  };
+
+  return {
+    context,
+    getTool: () => registeredTool,
+    emit: async (event: string, input: any, output: any) => {
+      for (const fn of hooks.get(event) ?? []) {
+        await fn(input, output);
+      }
+    },
+  };
+}
+
+describe('initialize timeout, indexing readiness wait, and wait_for_ready', () => {
+  it('declares initTimeoutMs (60s default) and indexingWaitTimeoutMs (30s default) in manifest.json', async () => {
+    const manifestPath = path.resolve(import.meta.dirname, '..', 'manifest.json');
+    const manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
+    const props = manifest.contributes.configuration.properties;
+    const keys = Object.keys(props);
+
+    assert.equal(props.initTimeoutMs.type, 'number');
+    assert.equal(props.initTimeoutMs.default, 60000);
+    assert.equal(props.initTimeoutMs.minimum, 5000);
+    assert.equal(props.initTimeoutMs.maximum, 300000);
+
+    assert.equal(props.indexingWaitTimeoutMs.type, 'number');
+    assert.equal(props.indexingWaitTimeoutMs.default, 30000);
+    assert.equal(props.indexingWaitTimeoutMs.minimum, 0);
+    assert.equal(props.indexingWaitTimeoutMs.maximum, 300000);
+
+    const reqIdx = keys.indexOf('requestTimeoutMs');
+    assert.equal(keys[reqIdx + 1], 'initTimeoutMs');
+    assert.equal(keys[reqIdx + 2], 'indexingWaitTimeoutMs');
+  });
+
+  it('uses initTimeoutMs independently of requestTimeoutMs and cleans up pool slot on init timeout', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'alma-lsp-init-to-'));
+    const storage = path.join(tmpRoot, 'storage');
+    const mockScript = await createMockLspScript(tmpRoot);
+    const javaDir = path.join(tmpRoot, 'java-proj');
+    await fs.mkdir(javaDir, { recursive: true });
+    await fs.writeFile(path.join(javaDir, 'pom.xml'), '<project/>');
+    const javaFile = path.join(javaDir, 'App.java');
+    await fs.writeFile(javaFile, 'class App {}\n');
+
+    try {
+      // 1. requestTimeoutMs (60ms) < initDelayMs (220ms) < initTimeoutMs (2000ms) -> succeeds!
+      const presetOk: ServerPreset = {
+        id: 'mock-ok',
+        command: process.execPath,
+        args: [mockScript, JSON.stringify({ initDelayMs: 220 })],
+        extensions: ['.mock'],
+        languageIds: { '.mock': 'mock' },
+        rootMarkers: ['.git'],
+      };
+      const clientOk = new LspClient({
+        preset: presetOk,
+        executable: process.execPath,
+        args: presetOk.args,
+        workspaceRoot: tmpRoot,
+        envPath: buildEnrichedPath(),
+        logger: silentLogger,
+        requestTimeoutMs: 60,
+        initTimeoutMs: 2000,
+      });
+      try {
+        await clientOk.start();
+        assert.equal(clientOk.isAlive, true);
+        assert.equal(clientOk.isReady, true);
+      } finally {
+        await clientOk.shutdown();
+      }
+
+      // 2. initDelayMs (1500ms) > initTimeoutMs (120ms) with large requestTimeoutMs (5000ms) -> times out and releases jdtls pool slot
+      const cfg = makeConfig({
+        requestTimeoutMs: 5000,
+        initTimeoutMs: 120,
+        jdtlsMaxInstances: 1,
+        servers: {
+          jdtls: {
+            command: process.execPath,
+            args: [mockScript, JSON.stringify({ initDelayMs: 1500 })],
+          },
+        },
+      });
+      const manager = new LspManager(() => cfg, storage, silentLogger);
+      try {
+        await assert.rejects(() => manager.getClientForFile(javaFile), /initialize.*timed out after 120ms/);
+        const stats = manager.getServerPoolStats('jdtls')!;
+        assert.equal(stats.occupied, 0, 'pool slot must be released after initialize timeout');
+      } finally {
+        await manager.shutdownAll();
+      }
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('semantic queries wait for indexing, continue immediately when ready, and return progress without killing on timeout', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'alma-lsp-idx-wait-'));
+    const storage = path.join(tmpRoot, 'storage');
+    const mockScript = await createMockLspScript(tmpRoot);
+    const projDir = path.join(tmpRoot, 'proj');
+    await fs.mkdir(projDir, { recursive: true });
+    const filePath = path.join(projDir, 'sample.mock');
+    await fs.writeFile(filePath, 'hello world\n');
+
+    // A) Indexing takes 600ms, indexingWaitTimeoutMs is 150ms -> times out with progress & keeps server alive, then succeeds once ready
+    const settings: Record<string, unknown> = {
+      indexingWaitTimeoutMs: 150,
+      servers: {
+        mock: {
+          command: process.execPath,
+          args: [mockScript, JSON.stringify({ mode: 'progress', indexDelayMs: 600, startIndexingOnInit: true })],
+          extensions: ['.mock'],
+          rootMarkers: ['sample.mock'],
+        },
+      },
+    };
+
+    const harness = createPluginHarness(settings, storage);
+    const plugin = await activate(harness.context);
+    try {
+      const tool = harness.getTool();
+      const timedOutMsg: string = await tool.execute({
+        action: 'definition',
+        file: filePath,
+        line: 1,
+        column: 1,
+      });
+      assert.match(timedOutMsg, /still indexing\/importing/i);
+      assert.match(timedOutMsg, /Indexing workspace/i);
+      assert.doesNotMatch(timedOutMsg, /No definition found/i);
+
+      // Server must still be alive in background
+      const statusText: string = await tool.execute({ action: 'status' });
+      assert.match(statusText, /mock \[pid=\d+, alive,/);
+
+      // Now wait_for_ready with generous timeout finishes early once 600ms indexing completes
+      const waitStart = Date.now();
+      const readyMsg: string = await tool.execute({
+        action: 'wait_for_ready',
+        file: filePath,
+        timeout_ms: 5000,
+      });
+      const waitElapsed = Date.now() - waitStart;
+      assert.match(readyMsg, /LSP mock is ready/);
+      assert.ok(waitElapsed < 3000, `expected early wakeup when indexing ends, waited ${waitElapsed}ms`);
+
+      // Subsequent definition query succeeds immediately
+      const defResult: string = await tool.execute({
+        action: 'definition',
+        file: filePath,
+        line: 1,
+        column: 1,
+      });
+      assert.match(defResult, /sample\.mock:1:1/);
+    } finally {
+      await plugin.dispose();
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('supports jdtls status/progress, error wakeup, exit wakeup, and servers without progress events', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'alma-lsp-jdtls-ready-'));
+    const storage = path.join(tmpRoot, 'storage');
+    const mockScript = await createMockLspScript(tmpRoot);
+    const projDir = path.join(tmpRoot, 'proj');
+    await fs.mkdir(projDir, { recursive: true });
+    const javaFile = path.join(projDir, 'Main.java');
+    await fs.writeFile(javaFile, 'class Main {}\n');
+    const plainFile = path.join(projDir, 'plain.noprogress');
+    await fs.writeFile(plainFile, 'plain\n');
+
+    // 1. Server with NO progress events -> immediate ready
+    const hPlain = createPluginHarness(
+      {
+        indexingWaitTimeoutMs: 5000,
+        servers: {
+          plain: {
+            command: process.execPath,
+            args: [mockScript, JSON.stringify({ mode: 'none' })],
+            extensions: ['.noprogress'],
+            rootMarkers: ['plain.noprogress'],
+          },
+        },
+      },
+      storage,
+    );
+    const pPlain = await activate(hPlain.context);
+    try {
+      const t0 = Date.now();
+      const res: string = await hPlain.getTool().execute({
+        action: 'definition',
+        file: plainFile,
+        line: 1,
+        column: 1,
+      });
+      assert.match(res, /plain\.noprogress:1:1/);
+      assert.ok(Date.now() - t0 < 1500);
+    } finally {
+      await pPlain.dispose();
+    }
+
+    // 2. jdtls-style language/status Error wakes wait_for_ready immediately
+    const hErr = createPluginHarness(
+      {
+        indexingWaitTimeoutMs: 5000,
+        servers: {
+          jdtls: {
+            command: process.execPath,
+            args: [mockScript, JSON.stringify({ mode: 'jdtls', errorAfterMs: 120, startIndexingOnInit: true })],
+          },
+        },
+      },
+      storage,
+    );
+    const pErr = await activate(hErr.context);
+    try {
+      const t0 = Date.now();
+      const res: string = await hErr.getTool().execute({
+        action: 'wait_for_ready',
+        file: javaFile,
+        timeout_ms: 5000,
+      });
+      assert.match(res, /reported an error/i);
+      assert.match(res, /Gradle import failed/i);
+      assert.ok(Date.now() - t0 < 2000, 'error status should wake waiter immediately');
+    } finally {
+      await pErr.dispose();
+    }
+
+    // 3. Server crash during indexing wakes concurrent wait_for_ready callers cleanly
+    const hCrash = createPluginHarness(
+      {
+        indexingWaitTimeoutMs: 5000,
+        servers: {
+          crasher: {
+            command: process.execPath,
+            args: [mockScript, JSON.stringify({ mode: 'progress', crashAfterMs: 120, startIndexingOnInit: true })],
+            extensions: ['.crash'],
+            rootMarkers: ['Main.java'],
+          },
+        },
+      },
+      storage,
+    );
+    const crashFile = path.join(projDir, 'test.crash');
+    await fs.writeFile(crashFile, 'x\n');
+    const pCrash = await activate(hCrash.context);
+    try {
+      const [r1, r2] = await Promise.all([
+        hCrash.getTool().execute({ action: 'wait_for_ready', file: crashFile, timeout_ms: 5000 }),
+        hCrash.getTool().execute({ action: 'wait_for_ready', file: crashFile, timeout_ms: 5000 }),
+      ]);
+      assert.match(r1, /exited while waiting for readiness/i);
+      assert.match(r2, /exited while waiting for readiness/i);
+    } finally {
+      await pCrash.dispose();
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('skips Edit/Write auto-diagnostics during cold start and indexing, then syncs and reports once ready', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'alma-lsp-edit-hook-'));
+    const storage = path.join(tmpRoot, 'storage');
+    const mockScript = await createMockLspScript(tmpRoot);
+    const projDir = path.join(tmpRoot, 'proj');
+    await fs.mkdir(projDir, { recursive: true });
+    const filePath = path.join(projDir, 'doc.mock');
+    await fs.writeFile(filePath, 'DIAG_ERROR initial\n');
+
+    const harness = createPluginHarness(
+      {
+        autoDiagnostics: true,
+        autoDiagnosticsTimeoutMs: 1000,
+        autoDiagnosticsDebounceMs: 60,
+        indexingWaitTimeoutMs: 5000,
+        servers: {
+          mock: {
+            command: process.execPath,
+            args: [
+              mockScript,
+              JSON.stringify({ mode: 'progress', initDelayMs: 250, indexDelayMs: 250, startIndexingOnInit: true }),
+            ],
+            extensions: ['.mock'],
+            rootMarkers: ['doc.mock'],
+          },
+        },
+      },
+      storage,
+    );
+
+    const plugin = await activate(harness.context);
+    try {
+      // 1. Cold start Edit: must return immediately without waiting for 250ms init + 250ms indexing
+      const t0 = Date.now();
+      const out1: any = { result: 'Edited file' };
+      await harness.emit(
+        'tool.didExecute',
+        { tool: 'Edit', args: { file_path: filePath }, context: { workspacePath: projDir } },
+        out1,
+      );
+      const elapsedCold = Date.now() - t0;
+      assert.equal(out1.result, 'Edited file', 'cold-start edit should skip autoDiagnostics');
+      assert.ok(elapsedCold < 150, `cold-start edit must not block, took ${elapsedCold}ms`);
+
+      // 2. Wait for background warmup + indexing to finish via wait_for_ready (without passing file!)
+      const readyRes: string = await harness.getTool().execute({
+        action: 'wait_for_ready',
+        workspace: projDir,
+        timeout_ms: 5000,
+      });
+      assert.match(readyRes, /LSP mock is ready/);
+
+      // 3. Edit after ready: updates disk content and receives diagnostics from synced document
+      await fs.writeFile(filePath, 'DIAG_ERROR updated after ready\n');
+      const out2: any = { result: 'Edited file again' };
+      await harness.emit(
+        'tool.didExecute',
+        { tool: 'Edit', args: { file_path: filePath }, context: { workspacePath: projDir } },
+        out2,
+      );
+      assert.match(out2.result, /Synthetic error from synced content/);
+    } finally {
+      await plugin.dispose();
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('verifies wait_for_ready and definition against real local gopls when installed', async () => {
+    const realGopls = resolveExecutable('gopls', buildEnrichedPath());
+    if (!realGopls) return;
+
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'alma-lsp-real-gopls-'));
+    const storage = path.join(tmpRoot, 'storage');
+    const goDir = path.join(tmpRoot, 'go-proj');
+    await fs.mkdir(goDir, { recursive: true });
+    await fs.writeFile(path.join(goDir, 'go.mod'), 'module example.com/readiness\n\ngo 1.22\n');
+    const goFile = path.join(goDir, 'main.go');
+    await fs.writeFile(
+      goFile,
+      'package main\n\nfunc greet() string { return "hi" }\n\nfunc main() { _ = greet() }\n',
+    );
+
+    const harness = createPluginHarness({ initTimeoutMs: 60000, indexingWaitTimeoutMs: 30000 }, storage);
+    const plugin = await activate(harness.context);
+    try {
+      const readyRes: string = await harness.getTool().execute({
+        action: 'wait_for_ready',
+        file: goFile,
+        timeout_ms: 15000,
+      });
+      assert.match(readyRes, /LSP gopls is ready/);
+
+      const defRes: string = await harness.getTool().execute({
+        action: 'definition',
+        file: goFile,
+        line: 5,
+        column: 20,
+      });
+      assert.match(defRes, /main\.go:3:6/);
+    } finally {
+      await plugin.dispose();
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+});

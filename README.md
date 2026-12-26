@@ -8,9 +8,9 @@ Language Server Protocol (LSP) code intelligence and automatic post-edit diagnos
   - `diagnostics`, `definition`, `type_definition`, `implementation`, `references`, `hover`
   - `document_symbols`, `workspace_symbols`, `incoming_calls`, `outgoing_calls`
   - `rename` (dry-run preview by default; pass `apply: true` to write edits)
-  - `code_actions`, `status` / `servers`, `restart`
-- **Automatic post-edit diagnostics**: hooks `tool.didExecute` on built-in `Edit`, `Write`, `EditHashline`, and `MultiEdit` calls, syncs the edited file to its LSP server, and appends errors/warnings back to the tool result.
-- **Lazy lifecycle & clean shutdown**: servers start on demand per `(server, workspaceRoot)`, report `$/progress` and `language/status` state, avoid idle reaping while indexing, enforce a shared cross-thread/subagent `jdtls` concurrency cap (default `2`) with LRU idle eviction, and shut down cleanly on plugin reload/unload or `app.willQuit`.
+  - `code_actions`, `wait_for_ready`, `status` / `servers`, `restart`
+- **Automatic post-edit diagnostics**: hooks `tool.didExecute` on built-in `Edit`, `Write`, `EditHashline`, and `MultiEdit` calls, syncs the edited file to its LSP server, and appends errors/warnings back to the tool result. Skips waiting during cold start, `initialize`, or background indexing so file edits are never blocked.
+- **Lazy lifecycle, indexing readiness & clean shutdown**: servers start on demand per `(server, workspaceRoot)` with a dedicated `initialize` handshake timeout (`initTimeoutMs`, default `60000` ms). Semantic queries wait briefly (up to `indexingWaitTimeoutMs`, default `30000` ms) while a server is importing/indexing instead of returning false empty results, and return current progress + a retry hint on timeout without killing the background server. Also enforces a shared cross-thread/subagent `jdtls` concurrency cap (default `2`) with LRU idle eviction, avoids idle reaping while indexing, and shuts down cleanly on plugin reload/unload or `app.willQuit`.
 - **Automatic relative-path resolution**: tracks each thread's working directory and injects it into `lsp` and post-edit hooks so relative file paths work without passing `workspace`.
 - **Command palette**: `LSP: Show Server Status` (`alma-lsp.status`) and `LSP: Restart All Servers` (`alma-lsp.restartAll`).
 
@@ -63,6 +63,8 @@ Configure under **Settings → Plugins → Alma LSP**. Alma's native plugin sett
 - `autoDiagnosticsDebounceMs` (`number`, default `350`): debounce window after `publishDiagnostics`.
 - `autoDiagnosticsSeverity` (`"error" | "warning" | "all"`, default `"warning"`): minimum severity for auto-diagnostics.
 - `requestTimeoutMs` (`number`, default `15000`): timeout for interactive `lsp` requests.
+- `initTimeoutMs` (`number`, default `60000`, range `5000–300000`): timeout for the LSP `initialize` handshake on server startup, independent of `requestTimeoutMs`.
+- `indexingWaitTimeoutMs` (`number`, default `30000`, range `0–300000`): max time semantic queries wait while a server is importing/indexing before returning current progress and a retry hint (keeps the server running in the background; set `0` to disable waiting).
 - `idleTimeoutMs` (`number`, default `600000`): idle shutdown timeout (paused while server is indexing/importing).
 - `injectSystemPrompt` (`boolean`, default `true`): append a static 2-line usage hint to the system prompt.
 

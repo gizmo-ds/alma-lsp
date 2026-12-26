@@ -2,7 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import type { Logger, LspDiagnostic, ServerPreset } from './types.ts';
+import type { Logger, LspDiagnostic, ReadyWaitResult, ServerPreset } from './types.ts';
 
 interface PendingRequest {
   method: string;
@@ -32,6 +32,12 @@ interface ProgressEntry {
   updatedAt: number;
 }
 
+interface ReadyWaiter {
+  startedAt: number;
+  resolve: (result: ReadyWaitResult) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
 export interface LspClientOptions {
   preset: ServerPreset;
   executable: string;
@@ -40,6 +46,7 @@ export interface LspClientOptions {
   envPath: string;
   logger: Logger;
   requestTimeoutMs: number;
+  initTimeoutMs?: number;
 }
 
 export class LspClient {
@@ -51,6 +58,7 @@ export class LspClient {
   private readonly envPath: string;
   private readonly logger: Logger;
   private readonly requestTimeoutMs: number;
+  private readonly initTimeoutMs: number;
 
   private proc: ChildProcessWithoutNullStreams | null = null;
   private nextId = 1;
@@ -63,10 +71,12 @@ export class LspClient {
   private openDocs = new Map<string, OpenDocState>();
   private diagnostics = new Map<string, { items: LspDiagnostic[]; updatedAt: number }>();
   private diagWaiters = new Set<DiagWaiter>();
+  private readyWaiters = new Set<ReadyWaiter>();
   private lastActivity = Date.now();
   private stderrTail: string[] = [];
   private serverStatus = 'initializing';
   private serverStatusMessage = '';
+  private lastExitError = '';
   private activeProgress = new Map<string, ProgressEntry>();
 
   constructor(opts: LspClientOptions) {
@@ -78,6 +88,7 @@ export class LspClient {
     this.envPath = opts.envPath;
     this.logger = opts.logger;
     this.requestTimeoutMs = opts.requestTimeoutMs;
+    this.initTimeoutMs = opts.initTimeoutMs ?? 60000;
   }
 
   get pid(): number | undefined {
@@ -97,7 +108,7 @@ export class LspClient {
   }
 
   get hasInFlightWork(): boolean {
-    return this.pending.size > 0 || this.diagWaiters.size > 0;
+    return this.pending.size > 0 || this.diagWaiters.size > 0 || this.readyWaiters.size > 0;
   }
 
   get isEvictable(): boolean {
@@ -130,6 +141,106 @@ export class LspClient {
 
   get isBusy(): boolean {
     return this.activeProgress.size > 0 || this.serverStatus === 'Starting' || this.serverStatus === 'initializing';
+  }
+
+  get isReady(): boolean {
+    return this.initialized && this.isAlive && !this.isBusy && this.serverStatus !== 'Error';
+  }
+
+  waitForReady(timeoutMs: number): Promise<ReadyWaitResult> {
+    this.touch();
+    if (!this.isAlive) {
+      return Promise.resolve({
+        ready: false,
+        state: 'exited',
+        elapsedMs: 0,
+        status: this.serverStatus,
+        progress: this.getProgressSummary(),
+        error: this.lastExitError || `LSP ${this.preset.id} is not running`,
+      });
+    }
+    if (this.serverStatus === 'Error') {
+      return Promise.resolve({
+        ready: false,
+        state: 'error',
+        elapsedMs: 0,
+        status: this.serverStatus,
+        progress: this.getProgressSummary(),
+        error: this.serverStatusMessage || `LSP ${this.preset.id} reported an error status`,
+      });
+    }
+    if (this.isReady) {
+      return Promise.resolve({
+        ready: true,
+        state: 'ready',
+        elapsedMs: 0,
+        status: this.serverStatus,
+        progress: this.getProgressSummary(),
+      });
+    }
+    const boundedTimeout = Math.max(0, Math.floor(timeoutMs));
+    if (boundedTimeout === 0) {
+      return Promise.resolve({
+        ready: false,
+        state: 'timeout',
+        elapsedMs: 0,
+        status: this.serverStatus,
+        progress: this.getProgressSummary(),
+      });
+    }
+
+    const startedAt = Date.now();
+    return new Promise<ReadyWaitResult>((resolve) => {
+      const waiter: ReadyWaiter = {
+        startedAt,
+        resolve,
+        timer: setTimeout(() => {
+          this.readyWaiters.delete(waiter);
+          resolve({
+            ready: false,
+            state: 'timeout',
+            elapsedMs: Date.now() - startedAt,
+            status: this.serverStatus,
+            progress: this.getProgressSummary(),
+          });
+        }, boundedTimeout),
+      };
+      this.readyWaiters.add(waiter);
+    });
+  }
+
+  private notifyReadyWaiters(): void {
+    if (this.readyWaiters.size === 0) return;
+
+    let terminalState: ReadyWaitResult['state'] | null = null;
+    let error: string | undefined;
+
+    if (!this.isAlive) {
+      terminalState = 'exited';
+      error = this.lastExitError || `LSP ${this.preset.id} exited`;
+    } else if (this.serverStatus === 'Error') {
+      terminalState = 'error';
+      error = this.serverStatusMessage || `LSP ${this.preset.id} reported an error status`;
+    } else if (this.isReady) {
+      terminalState = 'ready';
+    }
+
+    if (!terminalState) return;
+
+    const now = Date.now();
+    const progress = this.getProgressSummary();
+    for (const waiter of Array.from(this.readyWaiters)) {
+      this.readyWaiters.delete(waiter);
+      clearTimeout(waiter.timer);
+      waiter.resolve({
+        ready: terminalState === 'ready',
+        state: terminalState,
+        elapsedMs: now - waiter.startedAt,
+        status: this.serverStatus,
+        progress,
+        error,
+      });
+    }
   }
 
   getProgressSummary(): string {
@@ -183,14 +294,18 @@ export class LspClient {
 
     proc.on('error', (err) => {
       this.logger.error(`[${this.preset.id}] process error:`, err.message);
-      this.rejectAllPending(new Error(`LSP ${this.preset.id} process error: ${err.message}`));
+      this.lastExitError = `LSP ${this.preset.id} process error: ${err.message}`;
+      this.rejectAllPending(new Error(this.lastExitError));
+      this.notifyReadyWaiters();
     });
 
     proc.on('exit', (code, signal) => {
       this.logger.info(`[${this.preset.id}] exited (code=${code}, signal=${signal})`);
       this.initialized = false;
-      this.rejectAllPending(new Error(`LSP ${this.preset.id} exited (code=${code}, signal=${signal})`));
+      this.lastExitError = `LSP ${this.preset.id} exited (code=${code}, signal=${signal})`;
+      this.rejectAllPending(new Error(this.lastExitError));
       this.flushAllDiagWaiters();
+      this.notifyReadyWaiters();
     });
 
     const initParams = {
@@ -284,10 +399,16 @@ export class LspClient {
       },
     };
 
-    const initTimeout = Math.max(this.requestTimeoutMs, 20000);
-    const result = (await this.sendRequest('initialize', initParams, initTimeout)) as {
-      capabilities?: Record<string, unknown>;
-    };
+    const initTimeout = Math.max(1, this.initTimeoutMs);
+    let result: { capabilities?: Record<string, unknown> };
+    try {
+      result = (await this.sendRequest('initialize', initParams, initTimeout)) as {
+        capabilities?: Record<string, unknown>;
+      };
+    } catch (err) {
+      await this.shutdown();
+      throw err;
+    }
     this.serverCapabilities = result?.capabilities ?? {};
     this.sendNotification('initialized', {});
 
@@ -302,6 +423,7 @@ export class LspClient {
       this.serverStatus = this.preset.id === 'jdtls' ? 'Starting' : 'ready';
     }
     this.touch();
+    this.notifyReadyWaiters();
   }
 
   private handleStdout(chunk: Buffer): void {
@@ -456,6 +578,7 @@ export class LspClient {
         });
       } else if (kind === 'end') {
         this.activeProgress.delete(key);
+        this.notifyReadyWaiters();
       }
       return;
     }
@@ -474,6 +597,7 @@ export class LspClient {
         if (prev !== this.serverStatus) {
           this.logger.info(`[${this.preset.id}] status: ${this.serverStatus}${p.message ? ` — ${p.message}` : ''}`);
         }
+        this.notifyReadyWaiters();
       }
       return;
     }
@@ -492,6 +616,7 @@ export class LspClient {
       this.touch();
       if (p.complete) {
         this.activeProgress.delete(key);
+        this.notifyReadyWaiters();
       } else {
         const pct =
           typeof p.totalWork === 'number' && p.totalWork > 0 && typeof p.workDone === 'number'
@@ -710,7 +835,9 @@ export class LspClient {
   private async performShutdown(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    this.lastExitError = this.lastExitError || `LSP ${this.preset.id} shut down`;
     this.flushAllDiagWaiters();
+    this.notifyReadyWaiters();
 
     const proc = this.proc;
     this.proc = null;

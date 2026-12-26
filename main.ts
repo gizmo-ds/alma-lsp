@@ -26,11 +26,12 @@ import type {
   LspSymbolInformation,
   LspWorkspaceEdit,
   PluginConfig,
+  ReadyWaitResult,
   SeverityFilter,
 } from './types.ts';
 
 const SYSTEM_PROMPT_HINT =
-  'LSP code intelligence is available via `plugin--alma-lsp--lsp` (diagnostics, definition, references, hover, symbols, call hierarchy, rename, code_actions). Prefer it over grep when navigating definitions, references, types, or checking compiler diagnostics.';
+  'LSP code intelligence is available via `plugin--alma-lsp--lsp` (diagnostics, definition, references, hover, symbols, call hierarchy, rename, code_actions, wait_for_ready). Prefer it over grep when navigating definitions, references, types, or checking compiler diagnostics.';
 
 const EDIT_TOOL_NAMES = new Set(['Edit', 'Write', 'EditHashline', 'MultiEdit']);
 const LSP_TOOL_NAMES = new Set(['plugin--alma-lsp--lsp', 'alma-lsp.lsp', 'lsp']);
@@ -60,6 +61,8 @@ const DEFAULT_CONFIG: PluginConfig = {
   autoDiagnosticsDebounceMs: 350,
   autoDiagnosticsSeverity: 'warning',
   requestTimeoutMs: 15000,
+  initTimeoutMs: 60000,
+  indexingWaitTimeoutMs: 30000,
   idleTimeoutMs: 600000,
   injectSystemPrompt: true,
   jdtlsMaxInstances: 2,
@@ -91,6 +94,7 @@ interface LspToolParams {
     | 'outgoing_calls'
     | 'rename'
     | 'code_actions'
+    | 'wait_for_ready'
     | 'status'
     | 'servers'
     | 'restart';
@@ -103,6 +107,14 @@ interface LspToolParams {
   workspace?: string;
   include_declaration?: boolean;
   max_results?: number;
+  timeout_ms?: number;
+}
+
+function readBoundedNumber(raw: unknown, fallback: number, min: number, max: number): number {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(min, Math.min(max, Math.floor(num)));
 }
 
 function readConfig(context: any): PluginConfig {
@@ -118,6 +130,18 @@ function readConfig(context: any): PluginConfig {
     autoDiagnosticsDebounceMs: Number(s?.get?.('autoDiagnosticsDebounceMs', DEFAULT_CONFIG.autoDiagnosticsDebounceMs)) || 350,
     autoDiagnosticsSeverity: validSeverity,
     requestTimeoutMs: Number(s?.get?.('requestTimeoutMs', DEFAULT_CONFIG.requestTimeoutMs)) || 15000,
+    initTimeoutMs: readBoundedNumber(
+      s?.get?.('initTimeoutMs', DEFAULT_CONFIG.initTimeoutMs),
+      DEFAULT_CONFIG.initTimeoutMs,
+      5000,
+      300000,
+    ),
+    indexingWaitTimeoutMs: readBoundedNumber(
+      s?.get?.('indexingWaitTimeoutMs', DEFAULT_CONFIG.indexingWaitTimeoutMs),
+      DEFAULT_CONFIG.indexingWaitTimeoutMs,
+      0,
+      300000,
+    ),
     idleTimeoutMs: Number(s?.get?.('idleTimeoutMs', DEFAULT_CONFIG.idleTimeoutMs)) || 600000,
     injectSystemPrompt: Boolean(s?.get?.('injectSystemPrompt', DEFAULT_CONFIG.injectSystemPrompt)),
     jdtlsMaxInstances: Math.max(1, Math.min(16, Math.floor(Number(s?.get?.('jdtlsMaxInstances', DEFAULT_CONFIG.jdtlsMaxInstances)) || 2))),
@@ -150,6 +174,32 @@ function buildPosition(line?: number, column?: number): { line: number; characte
   }
   const col = column && Number.isFinite(column) && column >= 1 ? column : 1;
   return { line: Math.floor(line) - 1, character: Math.floor(col) - 1 };
+}
+
+function formatNotReadyForQuery(action: string, serverId: string, result: ReadyWaitResult): string {
+  const stateLabel = result.progress || result.status;
+  if (result.state === 'error') {
+    return `LSP ${serverId} reported an error during initialization/indexing (${stateLabel}): ${result.error || 'unknown error'}. Check action='status' or run action='restart'.`;
+  }
+  if (result.state === 'exited') {
+    return `LSP ${serverId} exited while waiting for readiness${result.error ? `: ${result.error}` : ''}. Retry '${action}' to restart it or check action='status'.`;
+  }
+  const waitedSec = (result.elapsedMs / 1000).toFixed(1).replace(/\.0$/, '');
+  return `LSP ${serverId} is still indexing/importing in the background after waiting ${waitedSec}s (state: ${stateLabel}). The server was kept running; retry '${action}' shortly or call action='wait_for_ready' / action='status' to monitor progress.`;
+}
+
+function formatWaitForReadyResult(serverId: string, workspaceRoot: string, result: ReadyWaitResult): string {
+  const stateLabel = result.progress || result.status;
+  if (result.state === 'ready') {
+    return `LSP ${serverId} is ready (${workspaceRoot}, state: ${stateLabel}, waited ${result.elapsedMs}ms).`;
+  }
+  if (result.state === 'error') {
+    return `LSP ${serverId} reported an error (${workspaceRoot}, state: ${stateLabel}): ${result.error || 'unknown error'}.`;
+  }
+  if (result.state === 'exited') {
+    return `LSP ${serverId} exited while waiting for readiness (${workspaceRoot})${result.error ? `: ${result.error}` : ''}.`;
+  }
+  return `LSP ${serverId} is still indexing/importing after waiting ${result.elapsedMs}ms (${workspaceRoot}, state: ${stateLabel}). The server continues running in the background; call wait_for_ready again or check action='status'.`;
 }
 
 function formatStatusReport(manager: LspManager): string {
@@ -232,7 +282,7 @@ export async function activate(context: any) {
 
   const lspTool = context.tools.register('lsp', {
     description:
-      'Code intelligence via Language Server Protocol (LSP). Supports diagnostics, definition, type_definition, implementation, references, hover, document_symbols, workspace_symbols, incoming_calls, outgoing_calls, rename (dry-run by default), code_actions, status/servers, and restart. Line and column are 1-based.',
+      'Code intelligence via Language Server Protocol (LSP). Supports diagnostics, definition, type_definition, implementation, references, hover, document_symbols, workspace_symbols, incoming_calls, outgoing_calls, rename (dry-run by default), code_actions, wait_for_ready, status/servers, and restart. Semantic queries wait briefly while a server is importing/indexing instead of returning false empty results. Line and column are 1-based.',
     parameters: {
       type: 'object',
       properties: {
@@ -251,6 +301,7 @@ export async function activate(context: any) {
             'outgoing_calls',
             'rename',
             'code_actions',
+            'wait_for_ready',
             'status',
             'servers',
             'restart',
@@ -259,7 +310,7 @@ export async function activate(context: any) {
         },
         file: {
           type: 'string',
-          description: 'Path to the source file (required for all file/position actions).',
+          description: 'Path to the source file (required for file/position actions; optional for workspace_symbols and wait_for_ready).',
         },
         line: {
           type: 'number',
@@ -293,6 +344,10 @@ export async function activate(context: any) {
           type: 'number',
           description: 'Maximum number of results to return (default 50).',
         },
+        timeout_ms: {
+          type: 'number',
+          description: 'For wait_for_ready: bounded max wait time in ms (0-300000; defaults to indexingWaitTimeoutMs).',
+        },
       },
       required: ['action'],
     },
@@ -315,13 +370,45 @@ export async function activate(context: any) {
         return `Restarted LSP manager (shut down ${count} active server(s); servers will start lazily on next use).`;
       }
 
+      if (params.action === 'wait_for_ready') {
+        const waitTimeoutMs = readBoundedNumber(params.timeout_ms, cfg.indexingWaitTimeoutMs, 0, 300000);
+        try {
+          let client = null;
+          if (params.file) {
+            const absFile = resolveFilePath(params.file, fallbackWorkspace);
+            if (!fs.existsSync(absFile)) {
+              return `File not found: ${absFile}`;
+            }
+            const resolved = await manager.getClientForFile(absFile, fallbackWorkspace);
+            if (!resolved) {
+              const ext = path.extname(absFile) || '(no extension)';
+              return `No installed LSP server matches '${ext}'. Run action='servers' to inspect available servers.`;
+            }
+            client = resolved.client;
+          } else {
+            client = await manager.findActiveOrStartingClientForWorkspace(params.workspace || fallbackWorkspace);
+            if (!client) {
+              return "No active LSP server found for this workspace. Pass a 'file' inside the project to start and wait for its language server.";
+            }
+          }
+          const ready = await client.waitForReady(waitTimeoutMs);
+          return formatWaitForReadyResult(client.preset.id, client.workspaceRoot, ready);
+        } catch (err) {
+          return `LSP readiness failed: ${err instanceof Error ? err.message : String(err)}`;
+        }
+      }
+
       if (params.action === 'workspace_symbols') {
         let client = params.file
           ? (await manager.getClientForFile(resolveFilePath(params.file, fallbackWorkspace), fallbackWorkspace))?.client ?? null
-          : manager.findActiveClientForWorkspace(params.workspace);
+          : await manager.findActiveOrStartingClientForWorkspace(params.workspace);
 
         if (!client) {
           return 'No active LSP server for workspace_symbols. Pass a `file` inside the project to start its language server first.';
+        }
+        const ready = await client.waitForReady(cfg.indexingWaitTimeoutMs);
+        if (!ready.ready) {
+          return formatNotReadyForQuery(params.action, client.preset.id, ready);
         }
         const symbols = (await client.sendRequest<LspSymbolInformation[]>('workspace/symbol', {
           query: params.query ?? '',
@@ -345,6 +432,10 @@ export async function activate(context: any) {
       }
 
       const { client, languageId, workspaceRoot } = resolved;
+      const ready = await client.waitForReady(cfg.indexingWaitTimeoutMs);
+      if (!ready.ready) {
+        return formatNotReadyForQuery(params.action, client.preset.id, ready);
+      }
 
       if (params.action === 'diagnostics') {
         const diags = await client.getDiagnostics(absFile, languageId, {
@@ -511,10 +602,20 @@ export async function activate(context: any) {
       const absPath = resolveFilePath(rawPath, baseDir);
       if (!fs.existsSync(absPath)) return;
 
-      const resolved = await manager.getClientForFile(absPath, baseDir);
-      if (!resolved) return;
+      const lookup = manager.getReadyClientForFile(absPath, baseDir, {
+        startInBackground: true,
+        syncIfBusy: true,
+      });
+      if (lookup.state !== 'ready') {
+        if (lookup.state !== 'unmatched') {
+          logger.debug(
+            `autoDiagnostics skipped for ${absPath}: ${lookup.serverId ?? 'lsp'} is ${lookup.state}${lookup.progress ? ` (${lookup.progress})` : ''}`,
+          );
+        }
+        return;
+      }
 
-      const diags = await resolved.client.getDiagnostics(absPath, resolved.languageId, {
+      const diags = await lookup.client.getDiagnostics(absPath, lookup.languageId, {
         waitForUpdate: true,
         debounceMs: cfg.autoDiagnosticsDebounceMs,
         timeoutMs: cfg.autoDiagnosticsTimeoutMs,
@@ -524,7 +625,7 @@ export async function activate(context: any) {
       const filtered = filterDiagnostics(diags, cfg.autoDiagnosticsSeverity);
       if (filtered.length === 0) return;
 
-      const formatted = formatDiagnostics(absPath, filtered, resolved.workspaceRoot, 25);
+      const formatted = formatDiagnostics(absPath, filtered, lookup.workspaceRoot, 25);
       output.result = appendDiagnosticsToToolResult(res, formatted);
     } catch (err) {
       // Never fail or degrade normal file editing

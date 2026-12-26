@@ -8,7 +8,7 @@ import {
   getMergedPresets,
   resolvePresetExecutable,
 } from './servers.ts';
-import type { Logger, PluginConfig, ServerPreset } from './types.ts';
+import type { Logger, PluginConfig, ReadyWaitResult, ServerPreset } from './types.ts';
 
 export interface ManagedLspClient {
   readonly preset: ServerPreset;
@@ -19,11 +19,13 @@ export interface ManagedLspClient {
   readonly lastUsedAt: number;
   readonly status: string;
   readonly isBusy: boolean;
+  readonly isReady: boolean;
   readonly hasInFlightWork: boolean;
   readonly isEvictable: boolean;
   readonly openDocumentCount: number;
   readonly totalDiagnosticCount: number;
   getProgressSummary(): string;
+  waitForReady(timeoutMs: number): Promise<ReadyWaitResult>;
   touch(): void;
   start(): Promise<void>;
   shutdown(): Promise<void>;
@@ -33,6 +35,20 @@ export interface ManagedLspClient {
   sendRequest: LspClient['sendRequest'];
   sendNotification: LspClient['sendNotification'];
 }
+
+export type ReadyClientLookup =
+  | {
+      state: 'ready';
+      client: ManagedLspClient;
+      preset: ServerPreset;
+      languageId: string;
+      workspaceRoot: string;
+    }
+  | {
+      state: 'unmatched' | 'starting' | 'initializing' | 'indexing' | 'error';
+      serverId?: string;
+      progress?: string;
+    };
 
 export type LspClientFactory = (opts: LspClientOptions) => ManagedLspClient;
 
@@ -236,6 +252,63 @@ export class LspManager {
     };
   }
 
+  getReadyClientForFile(
+    filePath: string,
+    fallbackWorkspace?: string,
+    opts?: { startInBackground?: boolean; syncIfBusy?: boolean },
+  ): ReadyClientLookup {
+    const presets = this.getPresets();
+    const matched = findPresetForFile(filePath, presets, this.envPath);
+    if (!matched) return { state: 'unmatched' };
+
+    const workspaceRoot = findWorkspaceRoot(filePath, matched.preset.rootMarkers, fallbackWorkspace);
+    const resolvedRoot = path.resolve(workspaceRoot);
+    const key = `${matched.preset.id}::${resolvedRoot}`;
+
+    const existing = this.clients.get(key);
+    if (existing && existing.isAlive) {
+      if (existing.status === 'Error') {
+        return {
+          state: 'error',
+          serverId: matched.preset.id,
+          progress: existing.getProgressSummary(),
+        };
+      }
+      if (existing.isReady) {
+        existing.touch();
+        return {
+          state: 'ready',
+          client: existing,
+          preset: matched.preset,
+          languageId: matched.languageId,
+          workspaceRoot: resolvedRoot,
+        };
+      }
+      if (opts?.syncIfBusy) {
+        void existing.syncDocument(filePath, matched.languageId, true).catch(() => undefined);
+      }
+      return {
+        state: 'indexing',
+        serverId: matched.preset.id,
+        progress: existing.getProgressSummary(),
+      };
+    }
+
+    if (this.starting.has(key)) {
+      return { state: 'initializing', serverId: matched.preset.id };
+    }
+
+    if (opts?.startInBackground) {
+      void this.getOrStartClient(matched.preset, matched.executable, resolvedRoot).catch((err) => {
+        this.logger.debug(
+          `Background LSP warmup failed for ${matched.preset.id} (${resolvedRoot}):`,
+          err instanceof Error ? err.message : String(err),
+        );
+      });
+    }
+    return { state: 'starting', serverId: matched.preset.id };
+  }
+
   findActiveClientForWorkspace(workspaceRoot?: string): ManagedLspClient | null {
     const resolved = workspaceRoot ? path.resolve(workspaceRoot) : null;
     for (const client of this.clients.values()) {
@@ -247,6 +320,26 @@ export class LspManager {
     if (!resolved) {
       for (const client of this.clients.values()) {
         if (client.isAlive) return client;
+      }
+    }
+    return null;
+  }
+
+  async findActiveOrStartingClientForWorkspace(workspaceRoot?: string): Promise<ManagedLspClient | null> {
+    const active = this.findActiveClientForWorkspace(workspaceRoot);
+    if (active) return active;
+
+    const resolved = workspaceRoot ? path.resolve(workspaceRoot) : null;
+    for (const [key, startPromise] of this.starting.entries()) {
+      const sepIdx = key.indexOf('::');
+      const root = sepIdx >= 0 ? key.slice(sepIdx + 2) : '';
+      if (!resolved || root === resolved || resolved.startsWith(root + path.sep)) {
+        return await startPromise;
+      }
+    }
+    if (!resolved) {
+      for (const startPromise of this.starting.values()) {
+        return await startPromise;
       }
     }
     return null;
@@ -299,6 +392,7 @@ export class LspManager {
       envPath: this.envPath,
       logger: this.logger,
       requestTimeoutMs: config.requestTimeoutMs,
+      initTimeoutMs: config.initTimeoutMs,
     });
 
     const startPromise = (async () => {

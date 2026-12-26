@@ -158,6 +158,17 @@ export interface CustomServerOverride {
 
 export type SeverityFilter = 'error' | 'warning' | 'all';
 
+export type ReadyWaitState = 'ready' | 'timeout' | 'error' | 'exited';
+
+export interface ReadyWaitResult {
+  ready: boolean;
+  state: ReadyWaitState;
+  elapsedMs: number;
+  status: string;
+  progress: string;
+  error?: string;
+}
+
 export interface PluginConfig extends ServerPathSettings {
   enabled: boolean;
   autoDiagnostics: boolean;
@@ -165,6 +176,8 @@ export interface PluginConfig extends ServerPathSettings {
   autoDiagnosticsDebounceMs: number;
   autoDiagnosticsSeverity: SeverityFilter;
   requestTimeoutMs: number;
+  initTimeoutMs: number;
+  indexingWaitTimeoutMs: number;
   idleTimeoutMs: number;
   injectSystemPrompt: boolean;
   jdtlsMaxInstances: number;

@@ -21,6 +21,8 @@ function makeConfig(overrides: Partial<PluginConfig> = {}): PluginConfig {
     autoDiagnosticsDebounceMs: 350,
     autoDiagnosticsSeverity: 'warning',
     requestTimeoutMs: 15000,
+    initTimeoutMs: 60000,
+    indexingWaitTimeoutMs: 30000,
     idleTimeoutMs: 600000,
     injectSystemPrompt: true,
     jdtlsMaxInstances: 2,
@@ -96,6 +98,14 @@ class FakeClient implements ManagedLspClient {
 
   get isEvictable(): boolean {
     return this.isAlive && !this.isBusy && !this.hasInFlightWork;
+  }
+
+  get isReady(): boolean {
+    return this.isAlive && !this.isBusy && this.status !== 'Error';
+  }
+
+  async waitForReady(): Promise<{ ready: boolean; state: 'ready'; elapsedMs: number; status: string; progress: string }> {
+    return { ready: true, state: 'ready', elapsedMs: 0, status: this.status, progress: this.getProgressSummary() };
   }
 
   getProgressSummary(): string {

@@ -24,7 +24,7 @@
       {
         "id": "lsp",
         "name": "LSP",
-        "description": "Code intelligence via Language Server Protocol (diagnostics, definition, references, hover, symbols, call hierarchy, rename, code actions)."
+        "description": "Code intelligence via Language Server Protocol (diagnostics, definition, references, hover, symbols, call hierarchy, rename, code actions, wait_for_ready)."
       }
     ],
     "commands": [
@@ -78,6 +78,20 @@
           "minimum": 1000,
           "maximum": 60000,
           "description": "Timeout (ms) for interactive LSP tool requests."
+        },
+        "initTimeoutMs": {
+          "type": "number",
+          "default": 60000,
+          "minimum": 5000,
+          "maximum": 300000,
+          "description": "Timeout (ms) for the LSP initialize handshake on server startup."
+        },
+        "indexingWaitTimeoutMs": {
+          "type": "number",
+          "default": 30000,
+          "minimum": 0,
+          "maximum": 300000,
+          "description": "Max time (ms) semantic queries wait while a server is importing/indexing before returning progress and a retry hint (0 disables waiting)."
         },
         "idleTimeoutMs": {
           "type": "number",
