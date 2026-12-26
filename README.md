@@ -36,7 +36,12 @@ Servers are only started when their binary is found on `PATH` (including `~/.loc
 ### Via Alma UI (GitHub URL)
 
 1. Open **Settings → Plugins → Install → GitHub URL**.
-2. Paste this repository URL and confirm.
+2. Paste the repository URL below and confirm:
+
+   ```text
+   https://github.com/gizmo-ds/alma-lsp
+   ```
+
 3. Ensure the language server binaries you need are installed and on `PATH`.
 
 ### Local Development & Sync
