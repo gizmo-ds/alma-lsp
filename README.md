@@ -54,8 +54,9 @@ Alma's plugin scanner skips symlinked plugin directories, so sync runtime files 
 
 ## Configuration
 
-Configure under **Settings → Plugins → Alma LSP**:
+Configure under **Settings → Plugins → Alma LSP**. Alma's native plugin settings UI renders configuration properties as a flat list in manifest order (no collapsible section groups), so general options appear first and each language server's options are placed adjacently:
 
+**General**
 - `enabled` (`boolean`, default `true`): enable/disable the plugin.
 - `autoDiagnostics` (`boolean`, default `true`): append diagnostics automatically after `Edit`/`Write`.
 - `autoDiagnosticsTimeoutMs` (`number`, default `2500`): max wait for post-edit diagnostics.
@@ -64,14 +65,25 @@ Configure under **Settings → Plugins → Alma LSP**:
 - `requestTimeoutMs` (`number`, default `15000`): timeout for interactive `lsp` requests.
 - `idleTimeoutMs` (`number`, default `600000`): idle shutdown timeout (paused while server is indexing/importing).
 - `injectSystemPrompt` (`boolean`, default `true`): append a static 2-line usage hint to the system prompt.
+
+**Per-Server Binary Paths & `jdtls` Resources**
+- `jdtlsPath` (`string`, default `""`): optional binary path override for `jdtls`.
 - `jdtlsMaxInstances` (`number`, default `2`, range `1–16`): maximum concurrent `jdtls` instances shared across threads and subagents. Same-root workspaces reuse the running instance; when full, the least-recently-used idle instance is shut down first before starting a new one, while busy/indexing or in-flight instances are never evicted (returns a retry message when all slots are busy). Other language servers are not capped.
 - `jdtlsMaxHeap` (`string`, default `""`): optional JVM max heap per `jdtls` instance (e.g. `"2G"`, `"2048m"`). Leave empty to keep default `jdtls` launcher behavior. If custom `servers.jdtls.args` already specifies `-Xmx`, this setting is skipped; values below `1024m` also lower `-Xms` to match the launcher's `-Xms1G` default.
-- `servers` (`object`, default `{}`): override or add language servers by ID (`command`, `args`, `extensions`, `rootMarkers`, `languageIds`, `initializationOptions`, `settings`, `disabled`).
+- `goplsPath`, `vtslsPath`, `typescriptLanguageServerPath`, `yamlLanguageServerPath`, `rustAnalyzerPath`, `basedpyrightPath`, `pyrightPath`, `clangdPath`, `luaLanguageServerPath` (`string`, default `""`): optional binary path overrides for each built-in server.
+- `servers` (`object`, default `{}`): advanced JSON overrides or custom language servers keyed by server ID (`command`, `args`, `extensions`, `rootMarkers`, `languageIds`, `initializationOptions`, `settings`, `disabled`).
+
+**Binary path precedence & behavior:**
+1. Dedicated `*Path` setting (e.g. `goplsPath`) — highest priority when non-empty.
+2. `servers.<id>.command` — used when the dedicated `*Path` setting is empty.
+3. Default binary name resolved via `PATH`.
+
+Path fields support absolute paths, `~/` home expansion, and paths with spaces (spawned directly without a shell), for example: `/opt/lsp/bin/gopls`, `~/my tools/jdtls/bin/jdtls`. Each server keeps its own `args`, `disabled` state, and `jdtls` resource settings. If an explicitly configured path does not exist or is not executable, Alma LSP reports an explicit error and never silently falls back to a same-named binary on `PATH`. Clearing the field restores `servers.<id>.command` / `PATH` resolution. Already-running server instances continue using their previous binary until restarted via **LSP: Restart All Servers** (`alma-lsp.restartAll` or `lsp` tool `action: "restart"`).
 
 ## Testing
 
 ```bash
-node --test tests/jdtls-pool.test.ts
+node --test tests/*.test.ts
 ```
 
 ## License

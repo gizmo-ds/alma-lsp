@@ -2,7 +2,65 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import type { CustomServerOverride, PluginConfig, ServerPreset } from './types.ts';
+import type { CustomServerOverride, PluginConfig, ServerPathSettings, ServerPreset } from './types.ts';
+
+export const BUILTIN_SERVER_PATH_KEYS: Record<string, keyof ServerPathSettings> = {
+  jdtls: 'jdtlsPath',
+  gopls: 'goplsPath',
+  vtsls: 'vtslsPath',
+  'typescript-language-server': 'typescriptLanguageServerPath',
+  'yaml-language-server': 'yamlLanguageServerPath',
+  'rust-analyzer': 'rustAnalyzerPath',
+  basedpyright: 'basedpyrightPath',
+  pyright: 'pyrightPath',
+  clangd: 'clangdPath',
+  'lua-language-server': 'luaLanguageServerPath',
+};
+
+export function expandHomePath(rawPath: string): string {
+  if (rawPath === '~') return os.homedir();
+  if (rawPath.startsWith('~/') || rawPath.startsWith('~\\')) {
+    return path.join(os.homedir(), rawPath.slice(2));
+  }
+  return rawPath;
+}
+
+export function isExplicitPath(command: string): boolean {
+  return (
+    command === '~' ||
+    command.startsWith('~/') ||
+    command.startsWith('~\\') ||
+    path.isAbsolute(command) ||
+    command.includes(path.sep) ||
+    command.includes('/')
+  );
+}
+
+export interface ExecutableResolution {
+  executable: string | null;
+  error?: string;
+}
+
+export function checkExplicitExecutable(rawPath: string): ExecutableResolution {
+  const expanded = expandHomePath(rawPath.trim());
+  try {
+    const stat = fs.statSync(expanded);
+    if (!stat.isFile()) {
+      return { executable: null, error: `path is not a file (${expanded})` };
+    }
+    fs.accessSync(expanded, fs.constants.X_OK);
+    return { executable: expanded };
+  } catch (err: any) {
+    const code = err?.code;
+    if (code === 'ENOENT') {
+      return { executable: null, error: `file does not exist (${expanded})` };
+    }
+    if (code === 'EACCES') {
+      return { executable: null, error: `file is not executable (${expanded})` };
+    }
+    return { executable: null, error: `${err?.message || String(err)} (${expanded})` };
+  }
+}
 
 export function buildJdtlsDataDir(storagePath: string, workspaceRoot: string): string {
   const hash = crypto.createHash('sha1').update(path.resolve(workspaceRoot)).digest('hex').slice(0, 16);
@@ -256,17 +314,13 @@ export function clearExecutableCache(): void {
 }
 
 export function resolveExecutable(command: string, enrichedPath?: string): string | null {
-  if (!command) return null;
-  if (path.isAbsolute(command) || command.includes(path.sep)) {
-    try {
-      fs.accessSync(command, fs.constants.X_OK);
-      return command;
-    } catch {
-      return null;
-    }
+  const trimmed = command?.trim();
+  if (!trimmed) return null;
+  if (isExplicitPath(trimmed)) {
+    return checkExplicitExecutable(trimmed).executable;
   }
 
-  const cacheKey = `${command}::${enrichedPath ?? ''}`;
+  const cacheKey = `${trimmed}::${enrichedPath ?? ''}`;
   if (executableCache.has(cacheKey)) {
     return executableCache.get(cacheKey) ?? null;
   }
@@ -274,7 +328,7 @@ export function resolveExecutable(command: string, enrichedPath?: string): strin
   const searchPath = enrichedPath ?? buildEnrichedPath();
   for (const dir of searchPath.split(path.delimiter)) {
     if (!dir) continue;
-    const candidate = path.join(dir, command);
+    const candidate = path.join(dir, trimmed);
     try {
       const stat = fs.statSync(candidate);
       if (stat.isFile()) {
@@ -291,20 +345,62 @@ export function resolveExecutable(command: string, enrichedPath?: string): strin
   return null;
 }
 
-export function getMergedPresets(overrides?: Record<string, CustomServerOverride>): ServerPreset[] {
+export function resolvePresetExecutable(preset: ServerPreset, enrichedPath?: string): ExecutableResolution {
+  const raw = preset.command?.trim() ?? '';
+  const sourceLabel =
+    preset.commandSource === 'pathSetting'
+      ? preset.commandSettingKey || `${preset.id}Path`
+      : preset.commandSource === 'serversOverride'
+        ? `servers.${preset.id}.command`
+        : null;
+
+  if (isExplicitPath(raw)) {
+    const checked = checkExplicitExecutable(raw);
+    if (checked.executable) return checked;
+    const prefix = sourceLabel
+      ? `Configured binary for ${preset.id} (${sourceLabel}) is unavailable`
+      : `Binary for ${preset.id} is unavailable`;
+    return { executable: null, error: `${prefix}: ${checked.error}` };
+  }
+
+  const found = resolveExecutable(raw, enrichedPath);
+  if (found) return { executable: found };
+
+  if (sourceLabel) {
+    return {
+      executable: null,
+      error: `Configured binary for ${preset.id} (${sourceLabel}) was not found on PATH: '${raw}'`,
+    };
+  }
+  return { executable: null };
+}
+
+export function getMergedPresets(
+  overrides?: Record<string, CustomServerOverride>,
+  pathSettings?: Partial<ServerPathSettings>,
+): ServerPreset[] {
   const map = new Map<string, ServerPreset>();
   for (const preset of BUILTIN_PRESETS) {
-    map.set(preset.id, { ...preset, extensions: [...preset.extensions], args: [...preset.args], languageIds: { ...preset.languageIds }, rootMarkers: [...preset.rootMarkers] });
+    map.set(preset.id, {
+      ...preset,
+      commandSource: 'default',
+      extensions: [...preset.extensions],
+      args: [...preset.args],
+      languageIds: { ...preset.languageIds },
+      rootMarkers: [...preset.rootMarkers],
+    });
   }
 
   if (overrides && typeof overrides === 'object') {
     for (const [id, raw] of Object.entries(overrides)) {
       if (!raw || typeof raw !== 'object') continue;
+      const overrideCmd = typeof raw.command === 'string' ? raw.command.trim() : '';
       const existing = map.get(id);
       if (existing) {
         map.set(id, {
           ...existing,
-          command: raw.command ?? existing.command,
+          command: overrideCmd || existing.command,
+          commandSource: overrideCmd ? 'serversOverride' : existing.commandSource,
           args: raw.args ?? existing.args,
           extensions: raw.extensions ?? existing.extensions,
           languageIds: raw.languageIds ? { ...existing.languageIds, ...raw.languageIds } : existing.languageIds,
@@ -314,14 +410,15 @@ export function getMergedPresets(overrides?: Record<string, CustomServerOverride
           priority: raw.priority ?? existing.priority,
           disabled: raw.disabled ?? existing.disabled,
         });
-      } else if (raw.command && Array.isArray(raw.extensions) && raw.extensions.length > 0) {
+      } else if (overrideCmd && Array.isArray(raw.extensions) && raw.extensions.length > 0) {
         const languageIds: Record<string, string> = {};
         for (const ext of raw.extensions) {
           languageIds[ext.toLowerCase()] = raw.languageIds?.[ext] ?? raw.languageIds?.[ext.toLowerCase()] ?? id;
         }
         map.set(id, {
           id,
-          command: raw.command,
+          command: overrideCmd,
+          commandSource: 'serversOverride',
           args: raw.args ?? [],
           extensions: raw.extensions.map((e) => e.toLowerCase()),
           languageIds,
@@ -330,6 +427,24 @@ export function getMergedPresets(overrides?: Record<string, CustomServerOverride
           settings: raw.settings,
           priority: raw.priority ?? 110,
           disabled: raw.disabled ?? false,
+        });
+      }
+    }
+  }
+
+  // Dedicated per-server path settings take precedence over servers.<id>.command and built-in defaults,
+  // while preserving args, disabled state, and other preset options.
+  if (pathSettings && typeof pathSettings === 'object') {
+    for (const [id, key] of Object.entries(BUILTIN_SERVER_PATH_KEYS)) {
+      const configured = typeof pathSettings[key] === 'string' ? pathSettings[key]!.trim() : '';
+      if (!configured) continue;
+      const existing = map.get(id);
+      if (existing) {
+        map.set(id, {
+          ...existing,
+          command: configured,
+          commandSource: 'pathSetting',
+          commandSettingKey: key,
         });
       }
     }
@@ -351,10 +466,13 @@ export function findPresetForFile(
     .sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0));
 
   for (const preset of candidates) {
-    const executable = resolveExecutable(preset.command, enrichedPath);
-    if (executable) {
+    const resolved = resolvePresetExecutable(preset, enrichedPath);
+    if (resolved.executable) {
       const languageId = preset.languageIds[ext] ?? preset.id;
-      return { preset, executable, languageId };
+      return { preset, executable: resolved.executable, languageId };
+    }
+    if (resolved.error) {
+      throw new Error(resolved.error);
     }
   }
   return null;

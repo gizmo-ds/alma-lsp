@@ -64,6 +64,16 @@ const DEFAULT_CONFIG: PluginConfig = {
   injectSystemPrompt: true,
   jdtlsMaxInstances: 2,
   jdtlsMaxHeap: '',
+  jdtlsPath: '',
+  goplsPath: '',
+  vtslsPath: '',
+  typescriptLanguageServerPath: '',
+  yamlLanguageServerPath: '',
+  rustAnalyzerPath: '',
+  basedpyrightPath: '',
+  pyrightPath: '',
+  clangdPath: '',
+  luaLanguageServerPath: '',
   servers: {},
 };
 
@@ -112,6 +122,18 @@ function readConfig(context: any): PluginConfig {
     injectSystemPrompt: Boolean(s?.get?.('injectSystemPrompt', DEFAULT_CONFIG.injectSystemPrompt)),
     jdtlsMaxInstances: Math.max(1, Math.min(16, Math.floor(Number(s?.get?.('jdtlsMaxInstances', DEFAULT_CONFIG.jdtlsMaxInstances)) || 2))),
     jdtlsMaxHeap: String(s?.get?.('jdtlsMaxHeap', DEFAULT_CONFIG.jdtlsMaxHeap) ?? '').trim(),
+    jdtlsPath: String(s?.get?.('jdtlsPath', DEFAULT_CONFIG.jdtlsPath) ?? '').trim(),
+    goplsPath: String(s?.get?.('goplsPath', DEFAULT_CONFIG.goplsPath) ?? '').trim(),
+    vtslsPath: String(s?.get?.('vtslsPath', DEFAULT_CONFIG.vtslsPath) ?? '').trim(),
+    typescriptLanguageServerPath: String(
+      s?.get?.('typescriptLanguageServerPath', DEFAULT_CONFIG.typescriptLanguageServerPath) ?? '',
+    ).trim(),
+    yamlLanguageServerPath: String(s?.get?.('yamlLanguageServerPath', DEFAULT_CONFIG.yamlLanguageServerPath) ?? '').trim(),
+    rustAnalyzerPath: String(s?.get?.('rustAnalyzerPath', DEFAULT_CONFIG.rustAnalyzerPath) ?? '').trim(),
+    basedpyrightPath: String(s?.get?.('basedpyrightPath', DEFAULT_CONFIG.basedpyrightPath) ?? '').trim(),
+    pyrightPath: String(s?.get?.('pyrightPath', DEFAULT_CONFIG.pyrightPath) ?? '').trim(),
+    clangdPath: String(s?.get?.('clangdPath', DEFAULT_CONFIG.clangdPath) ?? '').trim(),
+    luaLanguageServerPath: String(s?.get?.('luaLanguageServerPath', DEFAULT_CONFIG.luaLanguageServerPath) ?? '').trim(),
     servers: (s?.get?.('servers', DEFAULT_CONFIG.servers) ?? {}) as PluginConfig['servers'],
   };
 }
@@ -155,11 +177,15 @@ function formatStatusReport(manager: LspManager): string {
   }
 
   const installed = available.filter((a) => a.executable !== null);
-  const missing = available.filter((a) => a.executable === null);
+  const misconfigured = available.filter((a) => a.executable === null && a.error);
+  const missing = available.filter((a) => a.executable === null && !a.error);
   lines.push('');
   lines.push(`Detected binaries (${installed.length}/${available.length}):`);
   for (const a of installed) {
     lines.push(`- ${a.id} (${a.extensions.join(', ')}) -> ${a.executable}`);
+  }
+  for (const a of misconfigured) {
+    lines.push(`- ${a.id} (${a.extensions.join(', ')}) -> UNAVAILABLE: ${a.error}`);
   }
   if (missing.length > 0) {
     lines.push(`Not installed: ${missing.map((m) => m.id).join(', ')}`);

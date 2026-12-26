@@ -161,6 +161,7 @@ export class LspClient {
     const proc = spawn(this.executable, this.args, {
       cwd: this.workspaceRoot,
       stdio: ['pipe', 'pipe', 'pipe'],
+      shell: false,
       env: {
         ...process.env,
         PATH: this.envPath,

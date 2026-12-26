@@ -91,22 +91,72 @@
           "default": true,
           "description": "Append a short static hint to the system prompt telling the model when to use the lsp tool."
         },
+        "jdtlsPath": {
+          "type": "string",
+          "default": "",
+          "description": "jdtls (Java): optional binary path override (supports ~/ and spaces; leave empty to use servers.jdtls.command or PATH)."
+        },
         "jdtlsMaxInstances": {
           "type": "number",
           "default": 2,
           "minimum": 1,
           "maximum": 16,
-          "description": "Maximum number of concurrent jdtls (Java) server instances shared across threads and subagents."
+          "description": "jdtls (Java): maximum concurrent instances shared across threads and subagents."
         },
         "jdtlsMaxHeap": {
           "type": "string",
           "default": "",
-          "description": "Optional JVM max heap size per jdtls instance (e.g. '2G' or '2048m'). Leave empty to keep default launcher behavior."
+          "description": "jdtls (Java): optional JVM max heap per instance (e.g. '2G' or '2048m'; leave empty to keep default launcher behavior)."
+        },
+        "goplsPath": {
+          "type": "string",
+          "default": "",
+          "description": "gopls (Go): optional binary path override (supports ~/ and spaces; leave empty to use servers.gopls.command or PATH)."
+        },
+        "vtslsPath": {
+          "type": "string",
+          "default": "",
+          "description": "vtsls (TypeScript/JavaScript): optional binary path override (supports ~/ and spaces; leave empty to use servers.vtsls.command or PATH)."
+        },
+        "typescriptLanguageServerPath": {
+          "type": "string",
+          "default": "",
+          "description": "typescript-language-server (TypeScript/JavaScript fallback): optional binary path override (supports ~/ and spaces; leave empty to use servers.typescript-language-server.command or PATH)."
+        },
+        "yamlLanguageServerPath": {
+          "type": "string",
+          "default": "",
+          "description": "yaml-language-server (YAML): optional binary path override (supports ~/ and spaces; leave empty to use servers.yaml-language-server.command or PATH)."
+        },
+        "rustAnalyzerPath": {
+          "type": "string",
+          "default": "",
+          "description": "rust-analyzer (Rust): optional binary path override (supports ~/ and spaces; leave empty to use servers.rust-analyzer.command or PATH)."
+        },
+        "basedpyrightPath": {
+          "type": "string",
+          "default": "",
+          "description": "basedpyright (Python): optional binary path override (supports ~/ and spaces; leave empty to use servers.basedpyright.command or PATH)."
+        },
+        "pyrightPath": {
+          "type": "string",
+          "default": "",
+          "description": "pyright (Python fallback): optional binary path override (supports ~/ and spaces; leave empty to use servers.pyright.command or PATH)."
+        },
+        "clangdPath": {
+          "type": "string",
+          "default": "",
+          "description": "clangd (C/C++): optional binary path override (supports ~/ and spaces; leave empty to use servers.clangd.command or PATH)."
+        },
+        "luaLanguageServerPath": {
+          "type": "string",
+          "default": "",
+          "description": "lua-language-server (Lua): optional binary path override (supports ~/ and spaces; leave empty to use servers.lua-language-server.command or PATH)."
         },
         "servers": {
           "type": "object",
           "default": {},
-          "description": "Custom language server overrides or additions keyed by server ID (fields: command, args, extensions, rootMarkers, languageIds, initializationOptions, settings, disabled)."
+          "description": "Advanced JSON overrides or custom language servers keyed by server ID (fields: command, args, extensions, rootMarkers, languageIds, initializationOptions, settings, disabled)."
         }
       }
     }

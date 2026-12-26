@@ -106,9 +106,26 @@ export interface LspCodeAction {
   command?: LspCommand;
 }
 
+export type CommandSource = 'default' | 'serversOverride' | 'pathSetting';
+
+export interface ServerPathSettings {
+  jdtlsPath: string;
+  goplsPath: string;
+  vtslsPath: string;
+  typescriptLanguageServerPath: string;
+  yamlLanguageServerPath: string;
+  rustAnalyzerPath: string;
+  basedpyrightPath: string;
+  pyrightPath: string;
+  clangdPath: string;
+  luaLanguageServerPath: string;
+}
+
 export interface ServerPreset {
   id: string;
   command: string;
+  commandSource?: CommandSource;
+  commandSettingKey?: string;
   args: string[];
   extensions: string[];
   languageIds: Record<string, string>;
@@ -141,7 +158,7 @@ export interface CustomServerOverride {
 
 export type SeverityFilter = 'error' | 'warning' | 'all';
 
-export interface PluginConfig {
+export interface PluginConfig extends ServerPathSettings {
   enabled: boolean;
   autoDiagnostics: boolean;
   autoDiagnosticsTimeoutMs: number;

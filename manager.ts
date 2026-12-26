@@ -6,7 +6,7 @@ import {
   findPresetForFile,
   findWorkspaceRoot,
   getMergedPresets,
-  resolveExecutable,
+  resolvePresetExecutable,
 } from './servers.ts';
 import type { Logger, PluginConfig, ServerPreset } from './types.ts';
 
@@ -54,6 +54,7 @@ export interface AvailableServerInfo {
   id: string;
   command: string;
   executable: string | null;
+  error?: string;
   extensions: string[];
 }
 
@@ -179,17 +180,22 @@ export class LspManager {
   }
 
   getPresets(): ServerPreset[] {
-    return getMergedPresets(this.getConfig().servers);
+    const cfg = this.getConfig();
+    return getMergedPresets(cfg.servers, cfg);
   }
 
   detectAvailableServers(): AvailableServerInfo[] {
     const presets = this.getPresets();
-    return presets.map((p) => ({
-      id: p.id,
-      command: p.command,
-      executable: resolveExecutable(p.command, this.envPath),
-      extensions: p.extensions,
-    }));
+    return presets.map((p) => {
+      const resolved = resolvePresetExecutable(p, this.envPath);
+      return {
+        id: p.id,
+        command: p.command,
+        executable: resolved.executable,
+        error: resolved.error,
+        extensions: p.extensions,
+      };
+    });
   }
 
   getActiveServers(): ActiveServerInfo[] {
