@@ -47,6 +47,9 @@ export interface LspClientOptions {
   logger: Logger;
   requestTimeoutMs: number;
   initTimeoutMs?: number;
+  shutdownTimeoutMs?: number;
+  exitTimeoutMs?: number;
+  sigtermTimeoutMs?: number;
 }
 
 export class LspClient {
@@ -59,6 +62,9 @@ export class LspClient {
   private readonly logger: Logger;
   private readonly requestTimeoutMs: number;
   private readonly initTimeoutMs: number;
+  private readonly shutdownTimeoutMs: number;
+  private readonly exitTimeoutMs: number;
+  private readonly sigtermTimeoutMs: number;
 
   private proc: ChildProcessWithoutNullStreams | null = null;
   private nextId = 1;
@@ -89,6 +95,9 @@ export class LspClient {
     this.logger = opts.logger;
     this.requestTimeoutMs = opts.requestTimeoutMs;
     this.initTimeoutMs = opts.initTimeoutMs ?? 60000;
+    this.shutdownTimeoutMs = opts.shutdownTimeoutMs ?? 3000;
+    this.exitTimeoutMs = opts.exitTimeoutMs ?? 1500;
+    this.sigtermTimeoutMs = opts.sigtermTimeoutMs ?? 500;
   }
 
   get pid(): number | undefined {
@@ -680,6 +689,9 @@ export class LspClient {
   }
 
   sendRequest<T = unknown>(method: string, params?: unknown, timeoutMs = this.requestTimeoutMs): Promise<T> {
+    if (this.disposed && method !== 'shutdown') {
+      return Promise.reject(new Error(`LSP ${this.preset.id} is shut down`));
+    }
     this.touch();
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
@@ -840,41 +852,44 @@ export class LspClient {
     this.notifyReadyWaiters();
 
     const proc = this.proc;
-    this.proc = null;
+    const shutdownErr = new Error(`LSP ${this.preset.id} shut down`);
+    this.rejectAllPending(shutdownErr);
 
     if (!proc || proc.exitCode !== null) {
-      this.rejectAllPending(new Error(`LSP ${this.preset.id} shut down`));
+      this.proc = null;
+      this.initialized = false;
       return;
     }
 
     try {
-      if (this.initialized) {
-        await Promise.race([
-          this.sendRequest('shutdown', null, 1200).catch(() => undefined),
-          delay(1200),
-        ]);
+      if (this.initialized && proc.stdin.writable) {
         try {
-          this.writeMessage({ jsonrpc: '2.0', method: 'exit', params: null });
+          await this.sendRequest('shutdown', null, this.shutdownTimeoutMs);
         } catch {
-          // ignore
+          // shutdown request timed out or failed; still attempt exit notification
+        }
+        if (proc.exitCode === null && proc.stdin.writable) {
+          try {
+            this.writeMessage({ jsonrpc: '2.0', method: 'exit', params: null });
+          } catch {
+            // ignore
+          }
+        }
+        if (proc.exitCode === null) {
+          await waitForExit(proc, this.exitTimeoutMs);
         }
       }
-    } catch {
-      // ignore
+    } finally {
+      this.rejectAllPending(shutdownErr);
     }
 
-    this.rejectAllPending(new Error(`LSP ${this.preset.id} shut down`));
-
-    if (proc.exitCode === null) {
-      await waitForExit(proc, 300);
-    }
     if (proc.exitCode === null) {
       try {
         proc.kill('SIGTERM');
       } catch {
         // ignore
       }
-      await waitForExit(proc, 400);
+      await waitForExit(proc, this.sigtermTimeoutMs);
     }
     if (proc.exitCode === null) {
       try {
@@ -882,7 +897,11 @@ export class LspClient {
       } catch {
         // ignore
       }
+      await waitForExit(proc, 300);
     }
+
+    this.proc = null;
+    this.initialized = false;
   }
 }
 
@@ -892,10 +911,6 @@ export function normalizeUri(uri: string): string {
   } catch {
     return uri;
   }
-}
-
-function delay(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms));
 }
 
 function waitForExit(proc: ChildProcessWithoutNullStreams, ms: number): Promise<void> {
