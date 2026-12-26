@@ -1,0 +1,767 @@
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import type { Logger, LspDiagnostic, ServerPreset } from './types.ts';
+
+interface PendingRequest {
+  method: string;
+  resolve: (value: unknown) => void;
+  reject: (reason: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+interface OpenDocState {
+  version: number;
+  languageId: string;
+  content: string;
+}
+
+interface DiagWaiter {
+  uri: string;
+  resolve: (diags: LspDiagnostic[]) => void;
+  timeoutTimer: ReturnType<typeof setTimeout>;
+  debounceTimer: ReturnType<typeof setTimeout> | null;
+  debounceMs: number;
+}
+
+interface ProgressEntry {
+  title?: string;
+  message?: string;
+  percentage?: number;
+  updatedAt: number;
+}
+
+export interface LspClientOptions {
+  preset: ServerPreset;
+  executable: string;
+  args: string[];
+  workspaceRoot: string;
+  envPath: string;
+  logger: Logger;
+  requestTimeoutMs: number;
+}
+
+export class LspClient {
+  readonly preset: ServerPreset;
+  readonly workspaceRoot: string;
+  readonly workspaceUri: string;
+  private readonly executable: string;
+  private readonly args: string[];
+  private readonly envPath: string;
+  private readonly logger: Logger;
+  private readonly requestTimeoutMs: number;
+
+  private proc: ChildProcessWithoutNullStreams | null = null;
+  private nextId = 1;
+  private pending = new Map<number, PendingRequest>();
+  private readBuffer: Buffer = Buffer.alloc(0);
+  private initialized = false;
+  private disposed = false;
+  private serverCapabilities: Record<string, unknown> = {};
+  private openDocs = new Map<string, OpenDocState>();
+  private diagnostics = new Map<string, { items: LspDiagnostic[]; updatedAt: number }>();
+  private diagWaiters = new Set<DiagWaiter>();
+  private lastActivity = Date.now();
+  private stderrTail: string[] = [];
+  private serverStatus = 'initializing';
+  private serverStatusMessage = '';
+  private activeProgress = new Map<string, ProgressEntry>();
+
+  constructor(opts: LspClientOptions) {
+    this.preset = opts.preset;
+    this.executable = opts.executable;
+    this.args = opts.args;
+    this.workspaceRoot = path.resolve(opts.workspaceRoot);
+    this.workspaceUri = pathToFileURL(this.workspaceRoot).toString();
+    this.envPath = opts.envPath;
+    this.logger = opts.logger;
+    this.requestTimeoutMs = opts.requestTimeoutMs;
+  }
+
+  get pid(): number | undefined {
+    return this.proc?.pid;
+  }
+
+  get isAlive(): boolean {
+    return !this.disposed && this.proc !== null && this.proc.exitCode === null && !this.proc.killed;
+  }
+
+  get idleMs(): number {
+    return Date.now() - this.lastActivity;
+  }
+
+  get openDocumentCount(): number {
+    return this.openDocs.size;
+  }
+
+  get totalDiagnosticCount(): number {
+    let total = 0;
+    for (const entry of this.diagnostics.values()) {
+      total += entry.items.length;
+    }
+    return total;
+  }
+
+  get capabilities(): Record<string, unknown> {
+    return this.serverCapabilities;
+  }
+
+  get status(): string {
+    return this.serverStatus;
+  }
+
+  get statusMessage(): string {
+    return this.serverStatusMessage;
+  }
+
+  get isBusy(): boolean {
+    return this.activeProgress.size > 0 || this.serverStatus === 'Starting' || this.serverStatus === 'initializing';
+  }
+
+  getProgressSummary(): string {
+    const parts: string[] = [];
+    if (this.serverStatus) {
+      parts.push(
+        this.serverStatusMessage
+          ? `${this.serverStatus} (${this.serverStatusMessage})`
+          : this.serverStatus,
+      );
+    }
+    for (const entry of this.activeProgress.values()) {
+      const label = [entry.title, entry.message].filter(Boolean).join(': ');
+      const pct = entry.percentage !== undefined ? ` (${entry.percentage}%)` : '';
+      if (label) parts.push(`${label}${pct}`);
+    }
+    return parts.join(' | ');
+  }
+
+  touch(): void {
+    this.lastActivity = Date.now();
+  }
+
+  async start(): Promise<void> {
+    if (this.initialized && this.isAlive) return;
+
+    this.logger.info(`Starting LSP ${this.preset.id} (${this.executable} ${this.args.join(' ')}) in ${this.workspaceRoot}`);
+
+    const proc = spawn(this.executable, this.args, {
+      cwd: this.workspaceRoot,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: {
+        ...process.env,
+        PATH: this.envPath,
+      },
+    });
+    this.proc = proc;
+
+    proc.stdout.on('data', (chunk: Buffer) => {
+      this.handleStdout(chunk);
+    });
+
+    proc.stderr.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8').trim();
+      if (!text) return;
+      this.stderrTail.push(text);
+      if (this.stderrTail.length > 20) this.stderrTail.shift();
+      this.logger.debug(`[${this.preset.id}:stderr] ${text.slice(0, 300)}`);
+    });
+
+    proc.on('error', (err) => {
+      this.logger.error(`[${this.preset.id}] process error:`, err.message);
+      this.rejectAllPending(new Error(`LSP ${this.preset.id} process error: ${err.message}`));
+    });
+
+    proc.on('exit', (code, signal) => {
+      this.logger.info(`[${this.preset.id}] exited (code=${code}, signal=${signal})`);
+      this.initialized = false;
+      this.rejectAllPending(new Error(`LSP ${this.preset.id} exited (code=${code}, signal=${signal})`));
+      this.flushAllDiagWaiters();
+    });
+
+    const initParams = {
+      processId: process.pid,
+      clientInfo: { name: 'alma-lsp', version: '1.0.0' },
+      rootPath: this.workspaceRoot,
+      rootUri: this.workspaceUri,
+      workspaceFolders: [
+        {
+          uri: this.workspaceUri,
+          name: path.basename(this.workspaceRoot),
+        },
+      ],
+      initializationOptions: this.preset.initializationOptions ?? {},
+      capabilities: {
+        workspace: {
+          configuration: true,
+          workspaceFolders: true,
+          applyEdit: true,
+          workspaceEdit: {
+            documentChanges: true,
+          },
+          symbol: {
+            dynamicRegistration: false,
+          },
+        },
+        textDocument: {
+          synchronization: {
+            dynamicRegistration: false,
+            willSave: false,
+            willSaveWaitUntil: false,
+            didSave: true,
+          },
+          hover: {
+            dynamicRegistration: false,
+            contentFormat: ['markdown', 'plaintext'],
+          },
+          definition: {
+            dynamicRegistration: false,
+            linkSupport: true,
+          },
+          typeDefinition: {
+            dynamicRegistration: false,
+            linkSupport: true,
+          },
+          implementation: {
+            dynamicRegistration: false,
+            linkSupport: true,
+          },
+          references: {
+            dynamicRegistration: false,
+          },
+          documentSymbol: {
+            dynamicRegistration: false,
+            hierarchicalDocumentSymbolSupport: true,
+          },
+          codeAction: {
+            dynamicRegistration: false,
+            codeActionLiteralSupport: {
+              codeActionKind: {
+                valueSet: [
+                  '',
+                  'quickfix',
+                  'refactor',
+                  'refactor.extract',
+                  'refactor.inline',
+                  'refactor.rewrite',
+                  'source',
+                  'source.organizeImports',
+                ],
+              },
+            },
+          },
+          rename: {
+            dynamicRegistration: false,
+            prepareSupport: false,
+          },
+          callHierarchy: {
+            dynamicRegistration: false,
+          },
+          publishDiagnostics: {
+            relatedInformation: true,
+          },
+          diagnostic: {
+            dynamicRegistration: false,
+          },
+        },
+        window: {
+          workDoneProgress: true,
+        },
+      },
+    };
+
+    const initTimeout = Math.max(this.requestTimeoutMs, 20000);
+    const result = (await this.sendRequest('initialize', initParams, initTimeout)) as {
+      capabilities?: Record<string, unknown>;
+    };
+    this.serverCapabilities = result?.capabilities ?? {};
+    this.sendNotification('initialized', {});
+
+    if (this.preset.settings && Object.keys(this.preset.settings).length > 0) {
+      this.sendNotification('workspace/didChangeConfiguration', {
+        settings: this.preset.settings,
+      });
+    }
+
+    this.initialized = true;
+    if (this.serverStatus === 'initializing') {
+      this.serverStatus = this.preset.id === 'jdtls' ? 'Starting' : 'ready';
+    }
+    this.touch();
+  }
+
+  private handleStdout(chunk: Buffer): void {
+    this.readBuffer = Buffer.concat([this.readBuffer, chunk]);
+
+    while (true) {
+      const headerEnd = this.readBuffer.indexOf('\r\n\r\n');
+      if (headerEnd === -1) return;
+
+      const headerStr = this.readBuffer.subarray(0, headerEnd).toString('ascii');
+      const match = /Content-Length:\s*(\d+)/i.exec(headerStr);
+      if (!match) {
+        // Skip malformed header chunk
+        this.readBuffer = this.readBuffer.subarray(headerEnd + 4);
+        continue;
+      }
+
+      const contentLength = Number.parseInt(match[1], 10);
+      const bodyStart = headerEnd + 4;
+      const bodyEnd = bodyStart + contentLength;
+      if (this.readBuffer.length < bodyEnd) return;
+
+      const bodyStr = this.readBuffer.subarray(bodyStart, bodyEnd).toString('utf8');
+      this.readBuffer = this.readBuffer.subarray(bodyEnd);
+
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(bodyStr);
+      } catch (err) {
+        this.logger.warn(`[${this.preset.id}] failed to parse JSON-RPC message:`, err);
+        continue;
+      }
+
+      this.handleMessage(msg);
+    }
+  }
+
+  private handleMessage(msg: Record<string, unknown>): void {
+    const hasId = msg.id !== undefined && msg.id !== null;
+    const hasMethod = typeof msg.method === 'string';
+
+    // Response to our request
+    if (hasId && !hasMethod) {
+      const id = Number(msg.id);
+      const pending = this.pending.get(id);
+      if (!pending) return;
+      this.pending.delete(id);
+      clearTimeout(pending.timer);
+
+      if (msg.error && typeof msg.error === 'object') {
+        const errObj = msg.error as { code?: number; message?: string };
+        pending.reject(new Error(`LSP ${pending.method} error (${errObj.code ?? '?'}): ${errObj.message ?? 'unknown'}`));
+      } else {
+        pending.resolve(msg.result);
+      }
+      return;
+    }
+
+    // Server-to-client request (MUST reply so server doesn't hang)
+    if (hasId && hasMethod) {
+      this.handleServerRequest(msg.id as number | string, msg.method as string, msg.params);
+      return;
+    }
+
+    // Server notification
+    if (hasMethod) {
+      this.handleServerNotification(msg.method as string, msg.params);
+    }
+  }
+
+  private handleServerRequest(id: number | string, method: string, params: unknown): void {
+    switch (method) {
+      case 'workspace/configuration': {
+        const items = (params as { items?: Array<{ section?: string }> })?.items ?? [];
+        const settings = this.preset.settings ?? {};
+        const result = items.map((item) => {
+          if (!item.section) return settings;
+          const parts = item.section.split('.');
+          let cur: unknown = settings;
+          for (const part of parts) {
+            if (cur && typeof cur === 'object' && part in (cur as Record<string, unknown>)) {
+              cur = (cur as Record<string, unknown>)[part];
+            } else {
+              cur = {};
+              break;
+            }
+          }
+          return cur ?? {};
+        });
+        this.sendResponse(id, result);
+        return;
+      }
+      case 'window/workDoneProgress/create':
+      case 'client/registerCapability':
+      case 'client/unregisterCapability': {
+        this.sendResponse(id, null);
+        return;
+      }
+      case 'workspace/workspaceFolders': {
+        this.sendResponse(id, [
+          { uri: this.workspaceUri, name: path.basename(this.workspaceRoot) },
+        ]);
+        return;
+      }
+      case 'workspace/applyEdit': {
+        this.sendResponse(id, { applied: false, failureReason: 'Server-initiated edits are not auto-applied' });
+        return;
+      }
+      default: {
+        this.sendErrorResponse(id, -32601, `Method not supported: ${method}`);
+      }
+    }
+  }
+
+  private handleServerNotification(method: string, params: unknown): void {
+    if (method === 'textDocument/publishDiagnostics' && params && typeof params === 'object') {
+      const p = params as { uri?: string; diagnostics?: LspDiagnostic[] };
+      if (!p.uri) return;
+      const normalizedUri = normalizeUri(p.uri);
+      const items = Array.isArray(p.diagnostics) ? p.diagnostics : [];
+      this.diagnostics.set(normalizedUri, { items, updatedAt: Date.now() });
+
+      for (const waiter of this.diagWaiters) {
+        if (waiter.uri === normalizedUri) {
+          if (waiter.debounceTimer) clearTimeout(waiter.debounceTimer);
+          waiter.debounceTimer = setTimeout(() => {
+            this.resolveDiagWaiter(waiter, items);
+          }, waiter.debounceMs);
+        }
+      }
+      return;
+    }
+
+    if (method === '$/progress' && params && typeof params === 'object') {
+      const p = params as {
+        token?: string | number;
+        value?: { kind?: string; title?: string; message?: string; percentage?: number };
+      };
+      if (p.token === undefined || !p.value) return;
+      const key = `lsp:${String(p.token)}`;
+      const { kind, title, message, percentage } = p.value;
+      this.touch();
+      if (kind === 'begin') {
+        this.activeProgress.set(key, { title, message, percentage, updatedAt: Date.now() });
+      } else if (kind === 'report') {
+        const prev = this.activeProgress.get(key);
+        this.activeProgress.set(key, {
+          title: title ?? prev?.title,
+          message: message ?? prev?.message,
+          percentage: percentage ?? prev?.percentage,
+          updatedAt: Date.now(),
+        });
+      } else if (kind === 'end') {
+        this.activeProgress.delete(key);
+      }
+      return;
+    }
+
+    if (method === 'language/status' && params && typeof params === 'object') {
+      const p = params as { type?: string; message?: string };
+      if (p.type) {
+        const prev = this.serverStatus;
+        if (p.type === 'ServiceReady' || p.type === 'Started' || p.type === 'Starting' || p.type === 'Error') {
+          this.serverStatus = p.type;
+        }
+        if (typeof p.message === 'string') {
+          this.serverStatusMessage = p.message;
+        }
+        this.touch();
+        if (prev !== this.serverStatus) {
+          this.logger.info(`[${this.preset.id}] status: ${this.serverStatus}${p.message ? ` — ${p.message}` : ''}`);
+        }
+      }
+      return;
+    }
+
+    if (method === 'language/progressReport' && params && typeof params === 'object') {
+      const p = params as {
+        id?: string;
+        task?: string;
+        subTask?: string;
+        status?: string;
+        complete?: boolean;
+        totalWork?: number;
+        workDone?: number;
+      };
+      const key = `jdtls:${p.id ?? p.task ?? 'default'}`;
+      this.touch();
+      if (p.complete) {
+        this.activeProgress.delete(key);
+      } else {
+        const pct =
+          typeof p.totalWork === 'number' && p.totalWork > 0 && typeof p.workDone === 'number'
+            ? Math.min(100, Math.round((p.workDone / p.totalWork) * 100))
+            : undefined;
+        this.activeProgress.set(key, {
+          title: p.task,
+          message: p.status || p.subTask,
+          percentage: pct,
+          updatedAt: Date.now(),
+        });
+      }
+      return;
+    }
+    // Ignore window/logMessage, window/showMessage, etc.
+  }
+
+  private resolveDiagWaiter(waiter: DiagWaiter, items: LspDiagnostic[]): void {
+    if (!this.diagWaiters.has(waiter)) return;
+    this.diagWaiters.delete(waiter);
+    clearTimeout(waiter.timeoutTimer);
+    if (waiter.debounceTimer) clearTimeout(waiter.debounceTimer);
+    waiter.resolve(items);
+  }
+
+  private flushAllDiagWaiters(): void {
+    for (const waiter of Array.from(this.diagWaiters)) {
+      const current = this.diagnostics.get(waiter.uri)?.items ?? [];
+      this.resolveDiagWaiter(waiter, current);
+    }
+  }
+
+  private writeMessage(payload: Record<string, unknown>): void {
+    if (!this.proc || !this.proc.stdin.writable) {
+      throw new Error(`LSP ${this.preset.id} stdin is not writable`);
+    }
+    const body = Buffer.from(JSON.stringify(payload), 'utf8');
+    const header = Buffer.from(`Content-Length: ${body.length}\r\n\r\n`, 'ascii');
+    this.proc.stdin.write(Buffer.concat([header, body]));
+  }
+
+  private sendResponse(id: number | string, result: unknown): void {
+    try {
+      this.writeMessage({ jsonrpc: '2.0', id, result });
+    } catch {
+      // ignore if process already exited
+    }
+  }
+
+  private sendErrorResponse(id: number | string, code: number, message: string): void {
+    try {
+      this.writeMessage({ jsonrpc: '2.0', id, error: { code, message } });
+    } catch {
+      // ignore
+    }
+  }
+
+  sendNotification(method: string, params?: unknown): void {
+    this.touch();
+    this.writeMessage({ jsonrpc: '2.0', method, params });
+  }
+
+  sendRequest<T = unknown>(method: string, params?: unknown, timeoutMs = this.requestTimeoutMs): Promise<T> {
+    this.touch();
+    const id = this.nextId++;
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        const progress = this.getProgressSummary();
+        const hint =
+          this.isBusy || (this.serverStatus && this.serverStatus !== 'ready' && this.serverStatus !== 'ServiceReady')
+            ? ` [server state: ${progress}; still indexing/importing in background — retry once ready or check action='status']`
+            : '';
+        reject(new Error(`LSP ${this.preset.id} request '${method}' timed out after ${timeoutMs}ms${hint}`));
+      }, timeoutMs);
+
+      this.pending.set(id, {
+        method,
+        resolve: resolve as (v: unknown) => void,
+        reject,
+        timer,
+      });
+
+      try {
+        this.writeMessage({ jsonrpc: '2.0', id, method, params });
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  async syncDocument(filePath: string, languageId: string, notifySave = false): Promise<{ uri: string; changed: boolean }> {
+    const absPath = path.resolve(filePath);
+    const uri = normalizeUri(pathToFileURL(absPath).toString());
+    const content = await fs.readFile(absPath, 'utf8');
+    const existing = this.openDocs.get(uri);
+
+    if (!existing) {
+      this.openDocs.set(uri, { version: 1, languageId, content });
+      this.sendNotification('textDocument/didOpen', {
+        textDocument: {
+          uri,
+          languageId,
+          version: 1,
+          text: content,
+        },
+      });
+      return { uri, changed: true };
+    }
+
+    if (existing.content !== content) {
+      const nextVersion = existing.version + 1;
+      existing.version = nextVersion;
+      existing.content = content;
+      this.sendNotification('textDocument/didChange', {
+        textDocument: { uri, version: nextVersion },
+        contentChanges: [{ text: content }],
+      });
+      if (notifySave) {
+        this.sendNotification('textDocument/didSave', {
+          textDocument: { uri },
+          text: content,
+        });
+      }
+      return { uri, changed: true };
+    }
+
+    if (notifySave) {
+      this.sendNotification('textDocument/didSave', {
+        textDocument: { uri },
+        text: content,
+      });
+    }
+    return { uri, changed: false };
+  }
+
+  getCachedDiagnostics(uri: string): LspDiagnostic[] {
+    return this.diagnostics.get(normalizeUri(uri))?.items ?? [];
+  }
+
+  async getDiagnostics(
+    filePath: string,
+    languageId: string,
+    opts: { waitForUpdate: boolean; debounceMs: number; timeoutMs: number; notifySave?: boolean },
+  ): Promise<LspDiagnostic[]> {
+    const absPath = path.resolve(filePath);
+    const uri = normalizeUri(pathToFileURL(absPath).toString());
+
+    // Register waiter BEFORE syncing so we never miss a fast publishDiagnostics notification
+    let waiterPromise: Promise<LspDiagnostic[]> | null = null;
+    if (opts.waitForUpdate) {
+      waiterPromise = new Promise<LspDiagnostic[]>((resolve) => {
+        const waiter: DiagWaiter = {
+          uri,
+          resolve,
+          debounceMs: opts.debounceMs,
+          debounceTimer: null,
+          timeoutTimer: setTimeout(() => {
+            const current = this.diagnostics.get(uri)?.items ?? [];
+            this.resolveDiagWaiter(waiter, current);
+          }, opts.timeoutMs),
+        };
+        this.diagWaiters.add(waiter);
+      });
+    }
+
+    const { changed } = await this.syncDocument(absPath, languageId, opts.notifySave ?? false);
+
+    // If server supports pull diagnostics (LSP 3.17), we can also query directly if nothing pushed yet
+    const supportsPull = Boolean(this.serverCapabilities.diagnosticProvider);
+
+    if (waiterPromise) {
+      const pushed = await waiterPromise;
+      if (pushed.length > 0 || !supportsPull) {
+        return pushed;
+      }
+    } else if (!changed && this.diagnostics.has(uri)) {
+      return this.diagnostics.get(uri)!.items;
+    }
+
+    if (supportsPull) {
+      try {
+        const res = (await this.sendRequest(
+          'textDocument/diagnostic',
+          { textDocument: { uri } },
+          Math.min(opts.timeoutMs, 5000),
+        )) as { items?: LspDiagnostic[] };
+        if (Array.isArray(res?.items)) {
+          this.diagnostics.set(uri, { items: res.items, updatedAt: Date.now() });
+          return res.items;
+        }
+      } catch {
+        // fall back to cached push diagnostics
+      }
+    }
+
+    return this.diagnostics.get(uri)?.items ?? [];
+  }
+
+  private rejectAllPending(err: Error): void {
+    for (const [id, req] of this.pending.entries()) {
+      clearTimeout(req.timer);
+      req.reject(err);
+      this.pending.delete(id);
+    }
+  }
+
+  async shutdown(): Promise<void> {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.flushAllDiagWaiters();
+
+    const proc = this.proc;
+    this.proc = null;
+
+    if (!proc || proc.exitCode !== null) {
+      this.rejectAllPending(new Error(`LSP ${this.preset.id} shut down`));
+      return;
+    }
+
+    try {
+      if (this.initialized) {
+        await Promise.race([
+          this.sendRequest('shutdown', null, 1200).catch(() => undefined),
+          delay(1200),
+        ]);
+        try {
+          this.writeMessage({ jsonrpc: '2.0', method: 'exit', params: null });
+        } catch {
+          // ignore
+        }
+      }
+    } catch {
+      // ignore
+    }
+
+    this.rejectAllPending(new Error(`LSP ${this.preset.id} shut down`));
+
+    if (proc.exitCode === null) {
+      await waitForExit(proc, 300);
+    }
+    if (proc.exitCode === null) {
+      try {
+        proc.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      await waitForExit(proc, 400);
+    }
+    if (proc.exitCode === null) {
+      try {
+        proc.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+export function normalizeUri(uri: string): string {
+  try {
+    return decodeURI(uri);
+  } catch {
+    return uri;
+  }
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+function waitForExit(proc: ChildProcessWithoutNullStreams, ms: number): Promise<void> {
+  if (proc.exitCode !== null) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      proc.off('exit', onExit);
+      resolve();
+    }, ms);
+    const onExit = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    proc.once('exit', onExit);
+  });
+}

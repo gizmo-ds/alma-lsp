@@ -1,0 +1,102 @@
+{
+  "id": "alma-lsp",
+  "name": "Alma LSP",
+  "version": "1.0.0",
+  "description": "Language Server Protocol (LSP) code intelligence and automatic post-edit diagnostics for Alma's built-in agent.",
+  "author": "Gizmo",
+  "main": "main.ts",
+  "engines": {
+    "alma": ">=0.1.0"
+  },
+  "type": "composite",
+  "permissions": [
+    "tools:register",
+    "process:spawn",
+    "filesystem:read",
+    "filesystem:write",
+    "notifications"
+  ],
+  "activationEvents": [
+    "onStartup"
+  ],
+  "contributes": {
+    "tools": [
+      {
+        "id": "lsp",
+        "name": "LSP",
+        "description": "Code intelligence via Language Server Protocol (diagnostics, definition, references, hover, symbols, call hierarchy, rename, code actions)."
+      }
+    ],
+    "commands": [
+      {
+        "id": "status",
+        "title": "LSP: Show Server Status",
+        "category": "LSP"
+      },
+      {
+        "id": "restartAll",
+        "title": "LSP: Restart All Servers",
+        "category": "LSP"
+      }
+    ],
+    "configuration": {
+      "title": "Alma LSP",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable or disable the Alma LSP plugin."
+        },
+        "autoDiagnostics": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically append LSP diagnostics after Edit/Write tool executions."
+        },
+        "autoDiagnosticsTimeoutMs": {
+          "type": "number",
+          "default": 2500,
+          "minimum": 300,
+          "maximum": 15000,
+          "description": "Maximum time (ms) to wait for diagnostics after a file edit."
+        },
+        "autoDiagnosticsDebounceMs": {
+          "type": "number",
+          "default": 350,
+          "minimum": 50,
+          "maximum": 3000,
+          "description": "Debounce window (ms) after receiving diagnostics before returning."
+        },
+        "autoDiagnosticsSeverity": {
+          "type": "string",
+          "default": "warning",
+          "enum": ["error", "warning", "all"],
+          "description": "Minimum diagnostic severity to report automatically after edits."
+        },
+        "requestTimeoutMs": {
+          "type": "number",
+          "default": 15000,
+          "minimum": 1000,
+          "maximum": 60000,
+          "description": "Timeout (ms) for interactive LSP tool requests."
+        },
+        "idleTimeoutMs": {
+          "type": "number",
+          "default": 600000,
+          "minimum": 30000,
+          "maximum": 3600000,
+          "description": "Idle timeout (ms) before automatically shutting down an unused LSP server."
+        },
+        "injectSystemPrompt": {
+          "type": "boolean",
+          "default": true,
+          "description": "Append a short static hint to the system prompt telling the model when to use the lsp tool."
+        },
+        "servers": {
+          "type": "object",
+          "default": {},
+          "description": "Custom language server overrides or additions keyed by server ID (fields: command, args, extensions, rootMarkers, languageIds, initializationOptions, settings, disabled)."
+        }
+      }
+    }
+  }
+}
