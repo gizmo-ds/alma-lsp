@@ -118,8 +118,13 @@ export interface ServerPreset {
   /** Priority when multiple presets match the same extension (higher wins). */
   priority?: number;
   disabled?: boolean;
-  /** Optional dynamic args builder (e.g., jdtls -data workspace isolation). */
-  buildArgs?: (ctx: { workspaceRoot: string; storagePath: string }) => string[];
+  /** Optional dynamic args builder (e.g., jdtls -data workspace isolation & JVM heap). */
+  buildArgs?: (ctx: {
+    workspaceRoot: string;
+    storagePath: string;
+    baseArgs: string[];
+    config: PluginConfig;
+  }) => string[];
 }
 
 export interface CustomServerOverride {
@@ -145,6 +150,8 @@ export interface PluginConfig {
   requestTimeoutMs: number;
   idleTimeoutMs: number;
   injectSystemPrompt: boolean;
+  jdtlsMaxInstances: number;
+  jdtlsMaxHeap: string;
   servers: Record<string, CustomServerOverride>;
 }
 

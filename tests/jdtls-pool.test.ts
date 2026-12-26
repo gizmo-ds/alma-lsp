@@ -1,0 +1,460 @@
+import * as assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { describe, it } from 'node:test';
+import type { LspClientOptions } from '../lsp-client.ts';
+import { LspManager, type ManagedLspClient } from '../manager.ts';
+import { buildEnrichedPath, buildJdtlsArgs, parseJvmHeapToMb, resolveExecutable } from '../servers.ts';
+import type { PluginConfig, ServerPreset } from '../types.ts';
+
+function delay(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+function makeConfig(overrides: Partial<PluginConfig> = {}): PluginConfig {
+  return {
+    enabled: true,
+    autoDiagnostics: true,
+    autoDiagnosticsTimeoutMs: 2500,
+    autoDiagnosticsDebounceMs: 350,
+    autoDiagnosticsSeverity: 'warning',
+    requestTimeoutMs: 15000,
+    idleTimeoutMs: 600000,
+    injectSystemPrompt: true,
+    jdtlsMaxInstances: 2,
+    jdtlsMaxHeap: '',
+    servers: {},
+    ...overrides,
+  };
+}
+
+const silentLogger = {
+  info: () => {},
+  warn: () => {},
+  error: () => {},
+  debug: () => {},
+};
+
+class FakeClient implements ManagedLspClient {
+  readonly preset: ServerPreset;
+  readonly workspaceRoot: string;
+  readonly args: string[];
+  pid: number;
+  isAlive = false;
+  lastUsedAt = Date.now();
+  status = 'initializing';
+  isBusy = false;
+  hasInFlightWork = false;
+  openDocumentCount = 0;
+  totalDiagnosticCount = 0;
+
+  private readonly startDelayMs: number;
+  private readonly shutdownDelayMs: number;
+  private readonly failStart: boolean;
+  private readonly onEvent: (ev: string) => void;
+  private readonly onRunningDelta: (delta: number) => void;
+  private shutdownPromise: Promise<void> | null = null;
+  private countedRunning = false;
+
+  constructor(
+    opts: LspClientOptions,
+    behavior: {
+      pid: number;
+      startDelayMs?: number;
+      shutdownDelayMs?: number;
+      failStart?: boolean;
+      onEvent?: (ev: string) => void;
+      onRunningDelta?: (delta: number) => void;
+    },
+  ) {
+    this.preset = opts.preset;
+    this.workspaceRoot = opts.workspaceRoot;
+    this.args = opts.args;
+    this.pid = behavior.pid;
+    this.startDelayMs = behavior.startDelayMs ?? 15;
+    this.shutdownDelayMs = behavior.shutdownDelayMs ?? 25;
+    this.failStart = behavior.failStart ?? false;
+    this.onEvent = behavior.onEvent ?? (() => {});
+    this.onRunningDelta = behavior.onRunningDelta ?? (() => {});
+  }
+
+  get idleMs(): number {
+    return Date.now() - this.lastUsedAt;
+  }
+
+  get isEvictable(): boolean {
+    return this.isAlive && !this.isBusy && !this.hasInFlightWork;
+  }
+
+  getProgressSummary(): string {
+    return this.isBusy ? `${this.status} (importing)` : this.status;
+  }
+
+  touch(): void {
+    this.lastUsedAt = Date.now();
+  }
+
+  async start(): Promise<void> {
+    this.onEvent(`start:begin:${path.basename(this.workspaceRoot)}`);
+    this.countedRunning = true;
+    this.onRunningDelta(1);
+    await delay(this.startDelayMs);
+    if (this.failStart) {
+      this.onEvent(`start:fail:${path.basename(this.workspaceRoot)}`);
+      throw new Error(`Simulated start failure for ${this.workspaceRoot}`);
+    }
+    this.isAlive = true;
+    this.status = 'ServiceReady';
+    this.touch();
+    this.onEvent(`start:end:${path.basename(this.workspaceRoot)}`);
+  }
+
+  shutdown(): Promise<void> {
+    if (this.shutdownPromise) return this.shutdownPromise;
+    this.shutdownPromise = (async () => {
+      this.onEvent(`stop:begin:${path.basename(this.workspaceRoot)}`);
+      await delay(this.shutdownDelayMs);
+      this.isAlive = false;
+      if (this.countedRunning) {
+        this.countedRunning = false;
+        this.onRunningDelta(-1);
+      }
+      this.onEvent(`stop:end:${path.basename(this.workspaceRoot)}`);
+    })();
+    return this.shutdownPromise;
+  }
+
+  syncDocument: any = async () => ({ uri: '', changed: false });
+  getCachedDiagnostics: any = () => [];
+  getDiagnostics: any = async () => [];
+  sendRequest: any = async () => null;
+  sendNotification: any = () => {};
+}
+
+async function createWorkspaces(tmpRoot: string, names: string[], marker: string, fileName: string): Promise<string[]> {
+  const files: string[] = [];
+  for (const name of names) {
+    const dir = path.join(tmpRoot, name);
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(path.join(dir, marker), '');
+    const file = path.join(dir, fileName);
+    await fs.writeFile(file, '');
+    files.push(file);
+  }
+  return files;
+}
+
+describe('jdtls resource limits and JVM heap configuration', () => {
+  it('enforces concurrent peak cap, deduplicates same-root startups, and rejects when all slots are busy', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'alma-lsp-pool-'));
+    const storage = path.join(tmpRoot, 'storage');
+    let nextPid = 1000;
+    let running = 0;
+    let peak = 0;
+    const created: FakeClient[] = [];
+
+    const manager = new LspManager(
+      () => makeConfig({ jdtlsMaxInstances: 2 }),
+      storage,
+      silentLogger,
+      (opts) => {
+        const c = new FakeClient(opts, {
+          pid: nextPid++,
+          startDelayMs: 40,
+          onRunningDelta: (d) => {
+            running += d;
+            if (running > peak) peak = running;
+          },
+        });
+        created.push(c);
+        return c;
+      },
+    );
+
+    try {
+      const [fA, fB, fC, fD] = await createWorkspaces(tmpRoot, ['proj-a', 'proj-b', 'proj-c', 'proj-d'], 'build.gradle', 'App.java');
+
+      // Concurrent duplicate calls to same root + distinct roots exceeding cap=2
+      const results = await Promise.allSettled([
+        manager.getClientForFile(fA),
+        manager.getClientForFile(fA),
+        manager.getClientForFile(fB),
+        manager.getClientForFile(fB),
+        manager.getClientForFile(fC),
+        manager.getClientForFile(fD),
+      ]);
+
+      assert.equal(results[0].status, 'fulfilled');
+      assert.equal(results[1].status, 'fulfilled');
+      assert.equal(results[2].status, 'fulfilled');
+      assert.equal(results[3].status, 'fulfilled');
+      assert.strictEqual((results[0] as any).value.client, (results[1] as any).value.client, 'same-root concurrent calls must share instance');
+      assert.strictEqual((results[2] as any).value.client, (results[3] as any).value.client, 'same-root concurrent calls must share instance');
+
+      // C and D arrived while A and B were still starting -> must fail with clear retry error
+      assert.equal(results[4].status, 'rejected');
+      assert.equal(results[5].status, 'rejected');
+      assert.match(String((results[4] as PromiseRejectedResult).reason), /concurrency limit reached \(2\/2 busy/i);
+      assert.match(String((results[4] as PromiseRejectedResult).reason), /retry shortly/i);
+
+      assert.equal(peak, 2, 'peak concurrent jdtls processes must never exceed limit=2');
+      assert.equal(created.length, 2);
+    } finally {
+      await manager.shutdownAll();
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('evicts least-recently-used idle instance and waits for exit before starting new instance', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'alma-lsp-lru-'));
+    const storage = path.join(tmpRoot, 'storage');
+    const events: string[] = [];
+    let running = 0;
+    let peak = 0;
+    let nextPid = 2000;
+
+    const manager = new LspManager(
+      () => makeConfig({ jdtlsMaxInstances: 2 }),
+      storage,
+      silentLogger,
+      (opts) =>
+        new FakeClient(opts, {
+          pid: nextPid++,
+          startDelayMs: 10,
+          shutdownDelayMs: 40,
+          onEvent: (ev) => events.push(ev),
+          onRunningDelta: (d) => {
+            running += d;
+            if (running > peak) peak = running;
+          },
+        }),
+    );
+
+    try {
+      const [fA, fB, fC] = await createWorkspaces(tmpRoot, ['proj-a', 'proj-b', 'proj-c'], 'build.gradle', 'App.java');
+
+      const a = (await manager.getClientForFile(fA))!.client as FakeClient;
+      await delay(15);
+      const b = (await manager.getClientForFile(fB))!.client as FakeClient;
+      await delay(15);
+      // Touch A so B becomes the least-recently-used idle instance
+      a.touch();
+
+      await manager.getClientForFile(fC);
+
+      assert.equal(peak, 2, 'must wait for evicted process exit before spawning replacement');
+      assert.equal(a.isAlive, true, 'recently used proj-a should remain alive');
+      assert.equal(b.isAlive, false, 'least-recently-used proj-b should be evicted');
+
+      const stopEndIdx = events.indexOf('stop:end:proj-b');
+      const startBeginIdx = events.indexOf('start:begin:proj-c');
+      assert.ok(stopEndIdx >= 0 && startBeginIdx > stopEndIdx, `expected proj-b stop:end before proj-c start:begin, got: ${events.join(', ')}`);
+    } finally {
+      await manager.shutdownAll();
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('never evicts instances that are indexing/importing or handling in-flight requests', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'alma-lsp-busy-'));
+    const storage = path.join(tmpRoot, 'storage');
+    let nextPid = 3000;
+
+    const manager = new LspManager(
+      () => makeConfig({ jdtlsMaxInstances: 2 }),
+      storage,
+      silentLogger,
+      (opts) => new FakeClient(opts, { pid: nextPid++, startDelayMs: 5, shutdownDelayMs: 10 }),
+    );
+
+    try {
+      const [fA, fB, fC] = await createWorkspaces(tmpRoot, ['proj-a', 'proj-b', 'proj-c'], 'build.gradle', 'App.java');
+
+      const a = (await manager.getClientForFile(fA))!.client as FakeClient;
+      const b = (await manager.getClientForFile(fB))!.client as FakeClient;
+
+      // Mark A as handling an in-flight request, B as indexing/importing
+      a.hasInFlightWork = true;
+      b.isBusy = true;
+      b.status = 'Starting';
+
+      await assert.rejects(
+        () => manager.getClientForFile(fC),
+        /concurrency limit reached \(2\/2 busy/,
+      );
+      assert.equal(a.isAlive, true);
+      assert.equal(b.isAlive, true);
+
+      // Once A finishes its request, A becomes evictable while B (still indexing) is protected
+      a.hasInFlightWork = false;
+      const c = (await manager.getClientForFile(fC))!.client as FakeClient;
+      assert.equal(c.isAlive, true);
+      assert.equal(a.isAlive, false, 'now-idle proj-a should be evicted');
+      assert.equal(b.isAlive, true, 'still-indexing proj-b must not be evicted');
+    } finally {
+      await manager.shutdownAll();
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('releases slot cleanly after a startup failure', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'alma-lsp-fail-'));
+    const storage = path.join(tmpRoot, 'storage');
+    let nextPid = 4000;
+    let shouldFail = true;
+
+    const manager = new LspManager(
+      () => makeConfig({ jdtlsMaxInstances: 1 }),
+      storage,
+      silentLogger,
+      (opts) => new FakeClient(opts, { pid: nextPid++, startDelayMs: 10, shutdownDelayMs: 25, failStart: shouldFail }),
+    );
+
+    try {
+      const [fA, fB] = await createWorkspaces(tmpRoot, ['proj-a', 'proj-b'], 'build.gradle', 'App.java');
+
+      await assert.rejects(() => manager.getClientForFile(fA), /Simulated start failure/);
+      const statsAfterFail = manager.getServerPoolStats('jdtls')!;
+      assert.equal(statsAfterFail.occupied, 0, 'slot must be fully released after failed startup shuts down');
+
+      shouldFail = false;
+      const b = (await manager.getClientForFile(fB))!.client;
+      assert.equal(b.isAlive, true);
+      assert.equal(manager.getServerPoolStats('jdtls')!.occupied, 1);
+    } finally {
+      await manager.shutdownAll();
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('does not limit non-jdtls language servers', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'alma-lsp-other-'));
+    const storage = path.join(tmpRoot, 'storage');
+    let nextPid = 5000;
+
+    const manager = new LspManager(
+      () => makeConfig({ jdtlsMaxInstances: 1 }),
+      storage,
+      silentLogger,
+      (opts) => new FakeClient(opts, { pid: nextPid++, startDelayMs: 10 }),
+    );
+
+    try {
+      const [g1, g2, g3] = await createWorkspaces(tmpRoot, ['go-1', 'go-2', 'go-3'], 'go.mod', 'main.go');
+      const [c1, c2, c3] = await Promise.all([
+        manager.getClientForFile(g1),
+        manager.getClientForFile(g2),
+        manager.getClientForFile(g3),
+      ]);
+      assert.ok(c1?.client.isAlive && c2?.client.isAlive && c3?.client.isAlive);
+      assert.equal(manager.getActiveServers().filter((s) => s.serverId === 'gopls').length, 3);
+    } finally {
+      await manager.shutdownAll();
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('builds jdtls JVM heap args accurately and preserves existing/custom args', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'alma-lsp-heap-'));
+    const storage = path.join(tmpRoot, 'storage');
+
+    try {
+      assert.deepEqual(parseJvmHeapToMb(''), null);
+      assert.deepEqual(parseJvmHeapToMb('2g'), { normalized: '2G', mb: 2048 });
+      assert.deepEqual(parseJvmHeapToMb('1536m'), { normalized: '1536M', mb: 1536 });
+      assert.deepEqual(parseJvmHeapToMb('invalid'), null);
+
+      // Unset -> no --jvm-arg added
+      const defaultArgs = buildJdtlsArgs({
+        workspaceRoot: tmpRoot,
+        storagePath: storage,
+        baseArgs: [],
+        config: makeConfig({ jdtlsMaxHeap: '' }),
+      });
+      assert.equal(defaultArgs.some((a) => a.includes('-Xmx')), false);
+      assert.equal(defaultArgs[0], '-data');
+
+      // 2G -> adds --jvm-arg=-Xmx2G only
+      const heap2g = buildJdtlsArgs({
+        workspaceRoot: tmpRoot,
+        storagePath: storage,
+        baseArgs: [],
+        config: makeConfig({ jdtlsMaxHeap: '2g' }),
+      });
+      assert.equal(heap2g[0], '--jvm-arg=-Xmx2G');
+      assert.equal(heap2g.some((a) => a.includes('-Xms')), false);
+
+      // 512m (< 1G) -> lowers -Xms too so jdtls.py's hardcoded -Xms1G doesn't fail HotSpot startup
+      const heap512 = buildJdtlsArgs({
+        workspaceRoot: tmpRoot,
+        storagePath: storage,
+        baseArgs: [],
+        config: makeConfig({ jdtlsMaxHeap: '512m' }),
+      });
+      assert.deepEqual(heap512.slice(0, 2), ['--jvm-arg=-Xms512M', '--jvm-arg=-Xmx512M']);
+
+      // Respects custom -Xmx and -data in servers.jdtls.args without duplicating
+      const customArgs = buildJdtlsArgs({
+        workspaceRoot: tmpRoot,
+        storagePath: storage,
+        baseArgs: ['--jvm-arg=-Xmx4G', '-data', '/custom/data'],
+        config: makeConfig({ jdtlsMaxHeap: '2G' }),
+      });
+      assert.deepEqual(customArgs, []);
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('passes --jvm-arg=-Xmx through the real local jdtls launcher to the Java process', async () => {
+    const envPath = buildEnrichedPath();
+    const jdtlsBin = resolveExecutable('jdtls', envPath);
+    if (!jdtlsBin) return; // skip if jdtls not installed
+
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'alma-lsp-real-heap-'));
+    const storage = path.join(tmpRoot, 'storage');
+    const args = buildJdtlsArgs({
+      workspaceRoot: tmpRoot,
+      storagePath: storage,
+      baseArgs: [],
+      config: makeConfig({ jdtlsMaxHeap: '1536m' }),
+    });
+
+    const proc = spawn(jdtlsBin, args, {
+      cwd: tmpRoot,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: { ...process.env, PATH: envPath },
+    });
+
+    try {
+      // Wait briefly for python launcher to os.execvp() into java
+      let cmdline = '';
+      for (let i = 0; i < 30; i++) {
+        await delay(100);
+        if (!proc.pid) break;
+        try {
+          const raw = await fs.readFile(`/proc/${proc.pid}/cmdline`, 'utf8');
+          if (raw.includes('org.eclipse.equinox.launcher')) {
+            cmdline = raw.split('\0').join(' ');
+            break;
+          }
+        } catch {
+          break;
+        }
+      }
+      assert.ok(cmdline.includes('-Xmx1536M'), `expected real jdtls java process cmdline to include -Xmx1536M, got: ${cmdline}`);
+      assert.ok(cmdline.includes('-data '), `expected real jdtls java process cmdline to include -data, got: ${cmdline}`);
+    } finally {
+      try {
+        proc.kill('SIGTERM');
+      } catch {}
+      await delay(300);
+      try {
+        if (proc.exitCode === null) proc.kill('SIGKILL');
+      } catch {}
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+});

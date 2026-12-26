@@ -2,11 +2,54 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import type { CustomServerOverride, ServerPreset } from './types.ts';
+import type { CustomServerOverride, PluginConfig, ServerPreset } from './types.ts';
 
 export function buildJdtlsDataDir(storagePath: string, workspaceRoot: string): string {
   const hash = crypto.createHash('sha1').update(path.resolve(workspaceRoot)).digest('hex').slice(0, 16);
   return path.join(storagePath, 'jdtls-data', hash);
+}
+
+export function parseJvmHeapToMb(raw: string | undefined): { normalized: string; mb: number } | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const match = /^(\d+)\s*([mMgG])$/.exec(trimmed);
+  if (!match) return null;
+  const value = Number.parseInt(match[1], 10);
+  if (!Number.isFinite(value) || value <= 0) return null;
+  const unit = match[2].toUpperCase();
+  const mb = unit === 'G' ? value * 1024 : value;
+  return { normalized: `${value}${unit}`, mb };
+}
+
+function hasArgMatching(args: string[], pattern: RegExp): boolean {
+  return args.some((a) => pattern.test(a));
+}
+
+export function buildJdtlsArgs(ctx: {
+  workspaceRoot: string;
+  storagePath: string;
+  baseArgs: string[];
+  config: PluginConfig;
+}): string[] {
+  const extra: string[] = [];
+
+  const heap = parseJvmHeapToMb(ctx.config.jdtlsMaxHeap);
+  if (heap && !hasArgMatching(ctx.baseArgs, /^(?:--jvm-arg=)?-Xmx/i)) {
+    // jdtls launcher hardcodes -Xms1G before --jvm-arg; lower -Xms when max heap < 1G so HotSpot doesn't fail.
+    if (heap.mb < 1024 && !hasArgMatching(ctx.baseArgs, /^(?:--jvm-arg=)?-Xms/i)) {
+      extra.push(`--jvm-arg=-Xms${heap.normalized}`);
+    }
+    extra.push(`--jvm-arg=-Xmx${heap.normalized}`);
+  }
+
+  if (!ctx.baseArgs.includes('-data')) {
+    const dataDir = buildJdtlsDataDir(ctx.storagePath, ctx.workspaceRoot);
+    fs.mkdirSync(dataDir, { recursive: true });
+    extra.push('-data', dataDir);
+  }
+
+  return extra;
 }
 
 export const BUILTIN_PRESETS: ServerPreset[] = [
@@ -111,11 +154,7 @@ export const BUILTIN_PRESETS: ServerPreset[] = [
         },
       },
     },
-    buildArgs: ({ workspaceRoot, storagePath }) => {
-      const dataDir = buildJdtlsDataDir(storagePath, workspaceRoot);
-      fs.mkdirSync(dataDir, { recursive: true });
-      return ['-data', dataDir];
-    },
+    buildArgs: (ctx) => buildJdtlsArgs(ctx),
   },
   {
     id: 'yaml-language-server',

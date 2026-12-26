@@ -10,7 +10,7 @@ Language Server Protocol (LSP) code intelligence and automatic post-edit diagnos
   - `rename` (dry-run preview by default; pass `apply: true` to write edits)
   - `code_actions`, `status` / `servers`, `restart`
 - **Automatic post-edit diagnostics**: hooks `tool.didExecute` on built-in `Edit`, `Write`, `EditHashline`, and `MultiEdit` calls, syncs the edited file to its LSP server, and appends errors/warnings back to the tool result.
-- **Lazy lifecycle & clean shutdown**: servers start on demand per `(server, workspaceRoot)`, report `$/progress` and `language/status` state, avoid idle reaping while indexing, and shut down cleanly on plugin reload/unload or `app.willQuit`.
+- **Lazy lifecycle & clean shutdown**: servers start on demand per `(server, workspaceRoot)`, report `$/progress` and `language/status` state, avoid idle reaping while indexing, enforce a shared cross-thread/subagent `jdtls` concurrency cap (default `2`) with LRU idle eviction, and shut down cleanly on plugin reload/unload or `app.willQuit`.
 - **Automatic relative-path resolution**: tracks each thread's working directory and injects it into `lsp` and post-edit hooks so relative file paths work without passing `workspace`.
 - **Command palette**: `LSP: Show Server Status` (`alma-lsp.status`) and `LSP: Restart All Servers` (`alma-lsp.restartAll`).
 
@@ -59,7 +59,15 @@ Configure under **Settings → Plugins → Alma LSP**:
 - `requestTimeoutMs` (`number`, default `15000`): timeout for interactive `lsp` requests.
 - `idleTimeoutMs` (`number`, default `600000`): idle shutdown timeout (paused while server is indexing/importing).
 - `injectSystemPrompt` (`boolean`, default `true`): append a static 2-line usage hint to the system prompt.
+- `jdtlsMaxInstances` (`number`, default `2`, range `1–16`): maximum concurrent `jdtls` instances shared across threads and subagents. Same-root workspaces reuse the running instance; when full, the least-recently-used idle instance is shut down first before starting a new one, while busy/indexing or in-flight instances are never evicted (returns a retry message when all slots are busy). Other language servers are not capped.
+- `jdtlsMaxHeap` (`string`, default `""`): optional JVM max heap per `jdtls` instance (e.g. `"2G"`, `"2048m"`). Leave empty to keep default `jdtls` launcher behavior. If custom `servers.jdtls.args` already specifies `-Xmx`, this setting is skipped; values below `1024m` also lower `-Xms` to match the launcher's `-Xms1G` default.
 - `servers` (`object`, default `{}`): override or add language servers by ID (`command`, `args`, `extensions`, `rootMarkers`, `languageIds`, `initializationOptions`, `settings`, `disabled`).
+
+## Testing
+
+```bash
+node --test tests/jdtls-pool.test.ts
+```
 
 ## License
 

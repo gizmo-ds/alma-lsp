@@ -62,6 +62,8 @@ const DEFAULT_CONFIG: PluginConfig = {
   requestTimeoutMs: 15000,
   idleTimeoutMs: 600000,
   injectSystemPrompt: true,
+  jdtlsMaxInstances: 2,
+  jdtlsMaxHeap: '',
   servers: {},
 };
 
@@ -108,6 +110,8 @@ function readConfig(context: any): PluginConfig {
     requestTimeoutMs: Number(s?.get?.('requestTimeoutMs', DEFAULT_CONFIG.requestTimeoutMs)) || 15000,
     idleTimeoutMs: Number(s?.get?.('idleTimeoutMs', DEFAULT_CONFIG.idleTimeoutMs)) || 600000,
     injectSystemPrompt: Boolean(s?.get?.('injectSystemPrompt', DEFAULT_CONFIG.injectSystemPrompt)),
+    jdtlsMaxInstances: Math.max(1, Math.min(16, Math.floor(Number(s?.get?.('jdtlsMaxInstances', DEFAULT_CONFIG.jdtlsMaxInstances)) || 2))),
+    jdtlsMaxHeap: String(s?.get?.('jdtlsMaxHeap', DEFAULT_CONFIG.jdtlsMaxHeap) ?? '').trim(),
     servers: (s?.get?.('servers', DEFAULT_CONFIG.servers) ?? {}) as PluginConfig['servers'],
   };
 }
@@ -141,6 +145,13 @@ function formatStatusReport(manager: LspManager): string {
         `- ${s.serverId} [pid=${s.pid ?? '?'}, ${s.alive ? 'alive' : 'dead'}, ${stateText}] root=${s.workspaceRoot} docs=${s.openDocuments} diags=${s.diagnostics} idle=${s.idleSeconds}s`,
       );
     }
+  }
+
+  const jdtlsPool = manager.getServerPoolStats('jdtls');
+  if (jdtlsPool) {
+    lines.push(
+      `jdtls pool: ${jdtlsPool.occupied}/${jdtlsPool.limit} (active=${jdtlsPool.active}, starting=${jdtlsPool.starting}, stopping=${jdtlsPool.stopping})`,
+    );
   }
 
   const installed = available.filter((a) => a.executable !== null);

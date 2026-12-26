@@ -58,6 +58,7 @@ export class LspClient {
   private readBuffer: Buffer = Buffer.alloc(0);
   private initialized = false;
   private disposed = false;
+  private shutdownPromise: Promise<void> | null = null;
   private serverCapabilities: Record<string, unknown> = {};
   private openDocs = new Map<string, OpenDocState>();
   private diagnostics = new Map<string, { items: LspDiagnostic[]; updatedAt: number }>();
@@ -89,6 +90,18 @@ export class LspClient {
 
   get idleMs(): number {
     return Date.now() - this.lastActivity;
+  }
+
+  get lastUsedAt(): number {
+    return this.lastActivity;
+  }
+
+  get hasInFlightWork(): boolean {
+    return this.pending.size > 0 || this.diagWaiters.size > 0;
+  }
+
+  get isEvictable(): boolean {
+    return this.isAlive && !this.isBusy && !this.hasInFlightWork;
   }
 
   get openDocumentCount(): number {
@@ -687,7 +700,13 @@ export class LspClient {
     }
   }
 
-  async shutdown(): Promise<void> {
+  shutdown(): Promise<void> {
+    if (this.shutdownPromise) return this.shutdownPromise;
+    this.shutdownPromise = this.performShutdown();
+    return this.shutdownPromise;
+  }
+
+  private async performShutdown(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
     this.flushAllDiagWaiters();

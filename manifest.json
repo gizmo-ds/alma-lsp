@@ -91,6 +91,18 @@
           "default": true,
           "description": "Append a short static hint to the system prompt telling the model when to use the lsp tool."
         },
+        "jdtlsMaxInstances": {
+          "type": "number",
+          "default": 2,
+          "minimum": 1,
+          "maximum": 16,
+          "description": "Maximum number of concurrent jdtls (Java) server instances shared across threads and subagents."
+        },
+        "jdtlsMaxHeap": {
+          "type": "string",
+          "default": "",
+          "description": "Optional JVM max heap size per jdtls instance (e.g. '2G' or '2048m'). Leave empty to keep default launcher behavior."
+        },
         "servers": {
           "type": "object",
           "default": {},
