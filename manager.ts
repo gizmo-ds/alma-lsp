@@ -83,9 +83,14 @@ export interface ServerPoolStats {
   occupied: number;
 }
 
+const RESTART_MESSAGE = 'LSP manager is restarting or has restarted. Please retry the request.';
+
 export class LspManager {
+  private generation = 0;
+  private closed = false;
+  private draining: Promise<void> | null = null;
   private clients = new Map<string, ManagedLspClient>();
-  private starting = new Map<string, Promise<ManagedLspClient>>();
+  private starting = new Map<string, { client: ManagedLspClient; promise: Promise<ManagedLspClient> }>();
   private stoppingByServer = new Map<string, Set<Promise<void>>>();
   private admissionLocks = new Map<string, Promise<void>>();
   private idleTimer: ReturnType<typeof setInterval> | null = null;
@@ -107,6 +112,16 @@ export class LspManager {
     this.clientFactory = clientFactory;
     this.envPath = buildEnrichedPath();
     this.startIdleReaper();
+  }
+
+  get unavailableReason(): string | null {
+    if (this.closed) return 'This Alma LSP instance has shut down. Please retry in a new turn with the current plugin.';
+    return this.draining ? RESTART_MESSAGE : null;
+  }
+
+  private assertCurrent(generation = this.generation): void {
+    const reason = this.unavailableReason;
+    if (reason || generation !== this.generation) throw new Error(reason ?? RESTART_MESSAGE);
   }
 
   private startIdleReaper(): void {
@@ -238,12 +253,15 @@ export class LspManager {
     filePath: string,
     fallbackWorkspace?: string,
   ): Promise<{ client: ManagedLspClient; preset: ServerPreset; languageId: string; workspaceRoot: string } | null> {
+    const generation = this.generation;
+    this.assertCurrent(generation);
     const presets = this.getPresets();
     const matched = findPresetForFile(filePath, presets, this.envPath);
     if (!matched) return null;
 
     const workspaceRoot = findWorkspaceRoot(filePath, matched.preset.rootMarkers, fallbackWorkspace);
     const client = await this.getOrStartClient(matched.preset, matched.executable, workspaceRoot);
+    this.assertCurrent(generation);
     return {
       client,
       preset: matched.preset,
@@ -257,6 +275,8 @@ export class LspManager {
     fallbackWorkspace?: string,
     opts?: { startInBackground?: boolean; syncIfBusy?: boolean },
   ): ReadyClientLookup {
+    const reason = this.unavailableReason;
+    if (reason) return { state: 'error', progress: reason };
     const presets = this.getPresets();
     const matched = findPresetForFile(filePath, presets, this.envPath);
     if (!matched) return { state: 'unmatched' };
@@ -326,20 +346,19 @@ export class LspManager {
   }
 
   async findActiveOrStartingClientForWorkspace(workspaceRoot?: string): Promise<ManagedLspClient | null> {
+    const generation = this.generation;
+    this.assertCurrent(generation);
     const active = this.findActiveClientForWorkspace(workspaceRoot);
     if (active) return active;
 
     const resolved = workspaceRoot ? path.resolve(workspaceRoot) : null;
-    for (const [key, startPromise] of this.starting.entries()) {
+    for (const [key, { promise }] of this.starting.entries()) {
       const sepIdx = key.indexOf('::');
       const root = sepIdx >= 0 ? key.slice(sepIdx + 2) : '';
       if (!resolved || root === resolved || resolved.startsWith(root + path.sep)) {
-        return await startPromise;
-      }
-    }
-    if (!resolved) {
-      for (const startPromise of this.starting.values()) {
-        return await startPromise;
+        const client = await promise;
+        this.assertCurrent(generation);
+        return client;
       }
     }
     return null;
@@ -373,6 +392,7 @@ export class LspManager {
     executable: string,
     workspaceRoot: string,
   ): Promise<ManagedLspClient> {
+    const generation = this.generation;
     const config = this.getConfig();
     const extraArgs = preset.buildArgs
       ? preset.buildArgs({
@@ -395,23 +415,26 @@ export class LspManager {
       initTimeoutMs: config.initTimeoutMs,
     });
 
-    const startPromise = (async () => {
+    // Publish the handle before start() so shutdown can interrupt initialization immediately.
+    const promise = Promise.resolve().then(async () => {
+      this.assertCurrent(generation);
       try {
         await client.start();
-        this.clients.set(key, client);
-        this.starting.delete(key);
-        return client;
       } catch (err) {
-        // Hold the slot in `stopping` while shutting down the failed process, then release it cleanly.
-        const stopDone = this.trackStopping(preset.id, client.shutdown());
+        // A drain owns all old clients, including cleanup of interrupted starts.
+        this.assertCurrent(generation);
         this.starting.delete(key);
-        await stopDone;
+        await this.trackStopping(preset.id, client.shutdown());
         throw err;
       }
-    })();
+      this.assertCurrent(generation);
+      this.starting.delete(key);
+      this.clients.set(key, client);
+      return client;
+    });
 
-    this.starting.set(key, startPromise);
-    return startPromise;
+    this.starting.set(key, { client, promise });
+    return promise;
   }
 
   private async getOrStartClient(
@@ -429,7 +452,7 @@ export class LspManager {
     }
 
     const inflight = this.starting.get(key);
-    if (inflight) return inflight;
+    if (inflight) return inflight.promise;
 
     const limit = this.getServerLimit(preset.id);
     if (limit === null) {
@@ -442,14 +465,16 @@ export class LspManager {
 
     // Serialize admission & eviction for capacity-limited servers (e.g. jdtls) so concurrent calls never overshoot.
     // Wrap the returned promise in an object so async lock resolution does NOT await client.start() while holding the lock.
+    const generation = this.generation;
     const handle = await this.withServerAdmissionLock(preset.id, async () => {
+      this.assertCurrent(generation);
       const rechecked = this.clients.get(key);
       if (rechecked && rechecked.isAlive) {
         rechecked.touch();
         return { promise: Promise.resolve(rechecked) };
       }
       const recheckedStart = this.starting.get(key);
-      if (recheckedStart) return { promise: recheckedStart };
+      if (recheckedStart) return { promise: recheckedStart.promise };
 
       this.pruneDeadClients(preset.id);
 
@@ -463,6 +488,7 @@ export class LspManager {
         const stoppingSet = this.stoppingByServer.get(preset.id);
         if (stoppingSet && stoppingSet.size > 0) {
           await Promise.race(Array.from(stoppingSet));
+          this.assertCurrent(generation);
           this.pruneDeadClients(preset.id);
           continue;
         }
@@ -491,6 +517,7 @@ export class LspManager {
         const stopDone = this.trackStopping(preset.id, victim.client.shutdown());
         this.clients.delete(victim.key);
         await stopDone;
+        this.assertCurrent(generation);
       }
 
       return { promise: this.createStartPromise(key, preset, executable, resolvedRoot) };
@@ -500,6 +527,7 @@ export class LspManager {
   }
 
   async restartAll(): Promise<number> {
+    this.assertCurrent();
     clearExecutableCache();
     this.envPath = buildEnrichedPath();
     const count = this.clients.size;
@@ -507,31 +535,27 @@ export class LspManager {
     return count;
   }
 
-  async shutdownAll(stopReaper = true): Promise<void> {
-    if (stopReaper && this.idleTimer) {
-      clearInterval(this.idleTimer);
+  shutdownAll(stopReaper = true): Promise<void> {
+    if (stopReaper) {
+      this.closed = true;
+      if (this.idleTimer) clearInterval(this.idleTimer);
       this.idleTimer = null;
     }
+    if (this.draining) return this.draining;
 
-    const active = Array.from(this.clients.values());
+    this.generation++;
+    const pending = Array.from(this.starting.values());
+    const clients = [...this.clients.values(), ...pending.map((entry) => entry.client)];
     this.clients.clear();
-
-    const pendingStarts = Array.from(this.starting.values());
     this.starting.clear();
 
-    const stopPromises: Array<Promise<void>> = [
-      ...active.map((c) => this.trackStopping(c.preset.id, c.shutdown())),
-      ...pendingStarts.map((p) =>
-        p
-          .then((c) => this.trackStopping(c.preset.id, c.shutdown()))
-          .catch(() => undefined),
-      ),
-    ];
-
-    for (const set of this.stoppingByServer.values()) {
-      for (const p of set) stopPromises.push(p);
+    for (const client of clients) {
+      this.trackStopping(client.preset.id, client.shutdown());
     }
-
-    await Promise.allSettled(stopPromises);
+    const stops = Array.from(this.stoppingByServer.values()).flatMap((set) => [...set]);
+    this.draining = Promise.allSettled([...stops, ...pending.map((entry) => entry.promise)]).then(() => {
+      this.draining = null;
+    });
+    return this.draining;
   }
 }

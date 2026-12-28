@@ -3,8 +3,9 @@ import { spawn } from 'node:child_process';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { describe, it } from 'node:test';
+import { describe, it, type TestContext } from 'node:test';
 import type { LspClientOptions } from '../lsp-client.ts';
+import { activate } from '../main.ts';
 import { LspManager, type ManagedLspClient } from '../manager.ts';
 import { buildEnrichedPath, buildJdtlsArgs, parseJvmHeapToMb, resolveExecutable } from '../servers.ts';
 import { readConfig } from '../config.ts';
@@ -141,6 +142,142 @@ async function createWorkspaces(tmpRoot: string, names: string[], marker: string
   }
   return files;
 }
+
+async function lifecyclePool(t: TestContext) {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'alma-lsp-lifecycle-'));
+  const created: FakeClient[] = [];
+  const config = makeConfig({ jdtlsMaxInstances: 1, jdtlsPath: process.execPath, goplsPath: process.execPath });
+  const manager = new LspManager(() => config, root, silentLogger, (opts) => {
+    const client = new FakeClient(opts, { pid: 6000 + created.length, startDelayMs: 0, shutdownDelayMs: 0 });
+    created.push(client);
+    return client;
+  });
+  t.after(async () => {
+    await manager.shutdownAll();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const [a, b, c] = await createWorkspaces(root, ['a', 'b', 'c'], 'pom.xml', 'App.java');
+  return { manager, created, a, b, c };
+}
+
+describe('LSP manager lifecycle', () => {
+  it('rejects retained tool handlers after app quit or disposal and unregisters only once', async () => {
+    for (const quitFirst of [true, false]) {
+      let execute!: (params: { action: string }) => Promise<string>;
+      let quit!: () => Promise<void>;
+      let disposed = 0;
+      const plugin = await activate({
+        logger: silentLogger,
+        settings: { get: (_key: string, fallback: unknown) => fallback },
+        tools: {
+          register: (_id: string, tool: { execute: typeof execute }) => {
+            execute = tool.execute;
+            return { dispose: () => disposed++ };
+          },
+        },
+        events: {
+          on: (name: string, handler: typeof quit) => {
+            if (name === 'app.willQuit') quit = handler;
+            return { dispose() {} };
+          },
+        },
+        commands: { register: () => ({ dispose() {} }) },
+      });
+      const closing = quitFirst ? quit() : plugin.dispose();
+      assert.match(await execute({ action: 'restart' }), /retry/i);
+      await Promise.all([closing, plugin.dispose(), plugin.dispose()]);
+      assert.match(await execute({ action: 'diagnostics' }), /retry/i);
+      assert.equal(disposed, 1);
+    }
+  });
+
+  it('blocks stale foreground and background lookups even for uncapped servers', async (t) => {
+    const { manager, created, a } = await lifecyclePool(t);
+    const goFile = path.join(path.dirname(a), 'main.go');
+    await manager.shutdownAll();
+    await assert.rejects(manager.restartAll(), /retry/i);
+    await assert.rejects(manager.getClientForFile(goFile), /retry/i);
+    await assert.rejects(manager.findActiveOrStartingClientForWorkspace(), /retry/i);
+    assert.equal(manager.getReadyClientForFile(goFile, undefined, { startInBackground: true }).state, 'error');
+    assert.equal(created.length, 0);
+  });
+
+  it('cancels both an eviction waiter and a queued admission without spawning replacements', async (t) => {
+    const { manager, created, a, b, c } = await lifecyclePool(t);
+    await manager.getClientForFile(a);
+    const stopping = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const stop = created[0].shutdown.bind(created[0]);
+    const shutdown = t.mock.method(created[0], 'shutdown', async () => {
+      stopping.resolve();
+      await release.promise;
+      await stop();
+    });
+    const waiting = manager.getClientForFile(b);
+    await stopping.promise;
+    const queued = manager.getClientForFile(c);
+    const closing = manager.shutdownAll();
+    release.resolve();
+    await Promise.all([closing, assert.rejects(waiting, /retry/i), assert.rejects(queued, /retry/i)]);
+    assert.equal(shutdown.mock.callCount(), 1);
+    assert.equal(created.length, 1);
+    assert.equal(manager.getServerPoolStats('jdtls')!.occupied, 0);
+  });
+
+  it('interrupts initialization once and never publishes a late success to shared callers', async (t) => {
+    const { manager, created, a } = await lifecyclePool(t);
+    const started = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    t.mock.method(FakeClient.prototype, 'start', async function (this: FakeClient) {
+      this.isAlive = true;
+      started.resolve();
+      await finish.promise;
+    });
+    const first = manager.getClientForFile(a);
+    await started.promise;
+    const shared = manager.findActiveOrStartingClientForWorkspace();
+    const shutdown = t.mock.method(created[0], 'shutdown');
+    const closing = Promise.all([manager.shutdownAll(), manager.shutdownAll()]);
+    const stopsDuringInit = shutdown.mock.callCount();
+    finish.resolve();
+    await Promise.all([closing, assert.rejects(first, /retry/i), assert.rejects(shared, /retry/i)]);
+    assert.equal(stopsDuringInit, 1);
+    assert.equal(shutdown.mock.callCount(), 1);
+    assert.equal(created[0].isAlive, false);
+    assert.deepEqual(manager.getActiveServers(), []);
+    assert.equal(manager.getServerPoolStats('jdtls')!.occupied, 0);
+  });
+
+  it('keeps shutdown terminal when it overlaps restart before an uncapped start runs', async (t) => {
+    const { manager, created, a } = await lifecyclePool(t);
+    const goFile = path.join(path.dirname(a), 'main.go');
+    const start = t.mock.method(FakeClient.prototype, 'start');
+    const pending = manager.getClientForFile(goFile);
+    assert.equal(created.length, 1);
+    const restart = manager.restartAll();
+    const closing = manager.shutdownAll();
+    await Promise.all([restart, closing, assert.rejects(pending, /retry/i)]);
+    await assert.rejects(manager.getClientForFile(goFile), /retry/i);
+    assert.equal(start.mock.callCount(), 0);
+    assert.equal(created.length, 1);
+    assert.deepEqual(manager.getActiveServers(), []);
+  });
+
+  it('invalidates queued work on restart but still starts lazily and deduplicates new requests', async (t) => {
+    const { manager, created, a, b } = await lifecyclePool(t);
+    await manager.getClientForFile(a);
+    const queued = manager.getClientForFile(b);
+    const restart = manager.restartAll();
+    await assert.rejects(queued, /retry/i);
+    assert.equal(await restart, 1);
+    assert.equal(created.length, 1);
+    assert.equal(manager.getReadyClientForFile(a, undefined, { startInBackground: true }).state, 'starting');
+    const fresh = await manager.getClientForFile(a);
+    assert.equal(created.length, 2);
+    assert.equal(fresh?.client, created[1]);
+    assert.equal(manager.getReadyClientForFile(a).state, 'ready');
+  });
+});
 
 describe('jdtls resource limits and JVM heap configuration', () => {
   it('enforces concurrent peak cap, deduplicates same-root startups, and rejects when all slots are busy', async () => {

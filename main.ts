@@ -275,6 +275,8 @@ export async function activate(context: any) {
     },
     outputSafetyMode: 'compact',
     execute: async (params: LspToolParams, ctx?: any) => {
+      const reason = manager.unavailableReason;
+      if (reason) return reason;
       const cfg = getConfig();
       if (!cfg.enabled) {
         return 'Alma LSP plugin is disabled in settings.';
@@ -629,8 +631,11 @@ export async function activate(context: any) {
 
   logger.info('Alma LSP plugin activated');
 
+  let disposal: Promise<void> | undefined;
   return {
-    async dispose() {
+    dispose() {
+      if (disposal) return disposal;
+      disposal = manager.shutdownAll().then(() => logger.info('Alma LSP plugin disposed'));
       lspTool.dispose();
       willExecuteHook.dispose();
       didExecuteHook.dispose();
@@ -638,8 +643,7 @@ export async function activate(context: any) {
       willQuitHook.dispose();
       statusCmd.dispose();
       restartCmd.dispose();
-      await manager.shutdownAll();
-      logger.info('Alma LSP plugin disposed');
+      return disposal;
     },
   };
 }

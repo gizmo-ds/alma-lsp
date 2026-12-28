@@ -52,6 +52,8 @@ Alma's plugin scanner skips symlinked plugin directories, so sync runtime files 
 ./scripts/sync-local.sh
 ```
 
+The sync script refreshes **all** plugins, so run it only when no active sessions would be interrupted. If a reload happens during a turn, that turn may still hold the old tool handler. It will ask you to retry in a new turn rather than start an unmanaged server. **LSP: Restart All Servers** keeps the plugin loaded and starts fresh servers on demand.
+
 ## Configuration
 
 Configure under **Settings → Plugins → Alma LSP**. Alma's native plugin settings UI renders configuration properties as a flat list in manifest order (no collapsible section groups), so general options appear first and each language server's options are placed adjacently:
