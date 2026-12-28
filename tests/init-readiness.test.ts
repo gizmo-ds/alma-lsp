@@ -2,7 +2,7 @@ import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { describe, it } from 'node:test';
+import { describe, it, type TestContext } from 'node:test';
 import { LspClient } from '../lsp-client.ts';
 import { activate } from '../main.ts';
 import { LspManager } from '../manager.ts';
@@ -166,6 +166,13 @@ function handle(msg) {
     return;
   }
 
+  if (msg.method === 'test/notify') {
+    // Acknowledge after the notification so the test can inspect that exact state.
+    send({ jsonrpc: '2.0', ...msg.params });
+    send({ jsonrpc: '2.0', id: msg.id, result: null });
+    return;
+  }
+
   if (msg.method === 'textDocument/didOpen') {
     const td = msg.params.textDocument;
     docs.set(td.uri, td.text);
@@ -239,6 +246,27 @@ async function createMockLspScript(dir: string): Promise<string> {
   const scriptPath = path.join(dir, 'mock-lsp.mjs');
   await fs.writeFile(scriptPath, MOCK_LSP_SOURCE, 'utf8');
   return scriptPath;
+}
+
+async function startControlledClient(t: TestContext, id = 'jdtls') {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'alma-lsp-controlled-'));
+  const client = new LspClient({
+    preset: BUILTIN_PRESETS.find((p) => p.id === id)!,
+    executable: process.execPath,
+    args: [await createMockLspScript(dir)],
+    workspaceRoot: dir,
+    envPath: buildEnrichedPath(),
+    logger: silentLogger,
+    requestTimeoutMs: 5000,
+  });
+  t.after(async () => {
+    await client.shutdown();
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+  await client.start();
+  const notify = (method: string, params: unknown) => client.sendRequest('test/notify', { method, params });
+  const status = (type: string, message?: string) => notify('language/status', { type, message });
+  return { client, notify, status };
 }
 
 function createPluginHarness(settingsMap: Record<string, unknown>, storagePath: string) {
@@ -509,6 +537,151 @@ describe('initialize timeout, indexing readiness wait, and wait_for_ready', () =
       await plugin.dispose();
       await fs.rm(tmpRoot, { recursive: true, force: true });
     }
+  });
+
+  it('keeps jdtls waiters pending through Started (Ready), Starting and progress ending before ServiceReady', async (t) => {
+    const { client, status, notify } = await startControlledClient(t);
+    await status('Starting', 'Initializing');
+    const first = client.waitForReady(5000);
+    await status('Started', 'Ready');
+    assert.equal(client.hasInFlightWork, true, 'Started must not wake the existing waiter');
+    assert.equal(client.isReady, false);
+    assert.equal(client.isBusy, true);
+    assert.equal(client.isEvictable, false);
+    const poll = await client.waitForReady(0);
+    assert.equal(poll.state, 'timeout');
+    assert.equal(poll.status, 'Started');
+    assert.equal(poll.progress, 'Started (Ready) | waiting for ServiceReady');
+
+    const second = client.waitForReady(5000);
+    await status('Starting');
+    assert.equal(client.getProgressSummary(), 'Starting');
+    await notify('language/progressReport', { id: 'import', task: 'Import', complete: false });
+    await notify('language/progressReport', { id: 'import', complete: true });
+    assert.equal((await client.waitForReady(0)).state, 'timeout');
+    await status('ServiceReady');
+    for (const result of await Promise.all([first, second])) {
+      assert.equal(result.state, 'ready');
+      assert.equal(result.status, 'ServiceReady');
+    }
+    assert.equal(client.hasInFlightWork, false);
+    assert.equal(client.isEvictable, true);
+  });
+
+  it('requires all jdtls and LSP progress to finish, and rechecks later progress and status', async (t) => {
+    const { client, status, notify } = await startControlledClient(t);
+    const waiting = client.waitForReady(5000);
+    await notify('language/progressReport', { id: '1', task: 'Import', totalWork: 4, workDone: 1, complete: false });
+    await notify('$/progress', { token: '1', value: { kind: 'begin', title: 'Index' } });
+    await status('ServiceReady');
+    assert.equal(client.isReady, false);
+    assert.equal(client.isBusy, true);
+    await notify('$/progress', { token: '1', value: { kind: 'end' } });
+    const poll = await client.waitForReady(0);
+    assert.equal(poll.state, 'timeout');
+    assert.equal(poll.progress, 'ServiceReady | Import (25%)');
+    assert.equal(client.hasInFlightWork, true);
+    await notify('language/progressReport', { id: '1', complete: true });
+    const result = await waiting;
+    assert.equal(result.state, 'ready');
+    assert.equal(result.progress, 'ServiceReady');
+    assert.equal(client.isReady, true);
+
+    await notify('$/progress', { token: 2, value: { kind: 'begin', title: 'Rebuild' } });
+    assert.equal(client.isReady, false);
+    const again = client.waitForReady(5000);
+    await status('Starting');
+    await notify('$/progress', { token: 2, value: { kind: 'end' } });
+    await status('Started', 'Ready');
+    assert.equal(client.hasInFlightWork, true);
+    await status('ServiceReady');
+    assert.equal((await again).state, 'ready');
+    assert.equal((await client.waitForReady(0)).state, 'ready');
+  });
+
+  it('times out on Started alone and reports a later jdtls Error without reusing Ready as the error', async (t) => {
+    const { client, status } = await startControlledClient(t);
+    await status('Started', 'Ready');
+    const timeout = await client.waitForReady(1);
+    assert.equal(timeout.state, 'timeout');
+    assert.equal(timeout.ready, false);
+    assert.equal(client.hasInFlightWork, false);
+    assert.equal(client.isAlive, true);
+    const waiting = client.waitForReady(5000);
+    await status('Error');
+    for (const result of [await waiting, await client.waitForReady(0)]) {
+      assert.equal(result.state, 'error');
+      assert.equal(result.ready, false);
+      assert.equal(result.error, 'LSP jdtls reported an error status');
+      assert.equal(result.progress, 'Error');
+    }
+    assert.equal(client.isBusy, false);
+    assert.equal(client.isReady, false);
+  });
+
+  it('reclaims Started-only jdtls after idle, but protects progress, waiters and overlapping leases', async (t) => {
+    t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() });
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'alma-lsp-idle-'));
+    const cfg = makeConfig({
+      idleTimeoutMs: 30_000,
+      jdtlsMaxInstances: 1,
+      servers: { jdtls: { command: process.execPath, args: [await createMockLspScript(root), '{}'] } },
+    });
+    const manager = new LspManager(() => cfg, root, silentLogger);
+    t.after(async () => {
+      await manager.shutdownAll();
+      await fs.rm(root, { recursive: true, force: true });
+    });
+    const other = path.join(root, 'other');
+    await fs.mkdir(other);
+    await fs.writeFile(path.join(other, 'pom.xml'), '');
+    const file = path.join(other, 'Other.java');
+    const { client } = (await manager.getClientForFile(path.join(root, 'App.java'), root))!;
+    const notify = (method: string, params: unknown) => client.sendRequest('test/notify', { method, params });
+    await notify('language/status', { type: 'Started', message: 'Ready' });
+    assert.equal(client.isReady, false);
+    await assert.rejects(manager.getClientForFile(file), /concurrency limit/);
+    await notify('$/progress', { token: 1, value: { kind: 'begin' } });
+    t.mock.timers.tick(30_000);
+    await assert.rejects(manager.getClientForFile(file), /concurrency limit/);
+    await notify('$/progress', { token: 1, value: { kind: 'end' } });
+    const waiting = client.waitForReady(5000);
+    t.mock.timers.tick(30_000);
+    assert.equal(client.isAlive, true);
+    await notify('language/status', { type: 'ServiceReady' });
+    assert.equal((await waiting).ready, true);
+    const release = client.acquireLease!();
+    const second = client.acquireLease!();
+    release();
+    release();
+    assert.equal(client.isEvictable, false);
+    await assert.rejects(manager.getClientForFile(file), /concurrency limit/);
+    await notify('language/status', { type: 'Started' });
+    t.mock.timers.tick(30_000);
+    assert.equal(client.isAlive, true);
+    second();
+    assert.equal(client.hasInFlightWork, false);
+    t.mock.timers.tick(30_000);
+    assert.equal(client.isAlive, false);
+
+    // Admission can reclaim a stale Started client before the next reaper tick.
+    const replacement = (await manager.getClientForFile(file))!.client;
+    await replacement.sendRequest('test/notify', { method: 'language/status', params: { type: 'Started' } });
+    cfg.idleTimeoutMs = 1000;
+    t.mock.timers.tick(1000);
+    assert.equal(replacement.isAlive, true);
+    await manager.getClientForFile(path.join(root, 'App.java'), root);
+    assert.equal(replacement.isAlive, false);
+  });
+
+  it('still accepts Started without ServiceReady for other servers', async (t) => {
+    const { client, status } = await startControlledClient(t, 'gopls');
+    await status('Starting');
+    const waiting = client.waitForReady(5000);
+    await status('Started', 'Ready');
+    assert.equal((await waiting).state, 'ready');
+    assert.equal(client.isReady, true);
+    assert.equal(client.isBusy, false);
   });
 
   it('supports jdtls status/progress, error wakeup, exit wakeup, and servers without progress events', async () => {

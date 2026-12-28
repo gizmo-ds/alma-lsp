@@ -110,6 +110,7 @@ export async function executeQuery(
     return `Action '${params.action}' requires a 'file' parameter.`;
   }
 
+  let release: (() => void) | undefined;
   try {
     const resolved = absFile ? await manager.getClientForFile(absFile, fallbackWorkspace) : null;
     if (absFile && !resolved) {
@@ -120,6 +121,7 @@ export async function executeQuery(
     if (!client) {
       return "No active LSP server found for this workspace. Pass a 'file' inside the project to start its language server.";
     }
+    release = client.acquireLease?.();
     const workspaceRoot = client.workspaceRoot;
     const timeout = params.action === 'wait_for_ready'
       ? readBoundedNumber(params.timeout_ms, cfg.indexingWaitTimeoutMs, 0, 300000)
@@ -254,6 +256,7 @@ export async function executeQuery(
   } catch (err) {
     if (params.action !== 'wait_for_ready') throw err;
     return `LSP readiness failed: ${err instanceof Error ? err.message : String(err)}`;
-
+  } finally {
+    release?.();
   }
 }

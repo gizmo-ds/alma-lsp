@@ -247,12 +247,13 @@ export async function activate(context: any) {
         return;
       }
 
+      const release = lookup.client.acquireLease?.();
       const diags = await lookup.client.getDiagnostics(absPath, lookup.languageId, {
         waitForUpdate: true,
         debounceMs: cfg.autoDiagnosticsDebounceMs,
         timeoutMs: cfg.autoDiagnosticsTimeoutMs,
         notifySave: true,
-      });
+      }).finally(release);
 
       const filtered = filterDiagnostics(diags, cfg.autoDiagnosticsSeverity);
       if (filtered.length === 0) return;

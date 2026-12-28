@@ -79,6 +79,7 @@ export class LspClient {
   private diagWaiters = new Set<DiagWaiter>();
   private readyWaiters = new Set<ReadyWaiter>();
   private lastActivity = Date.now();
+  private leases = 0;
   private serverStatus = 'initializing';
   private serverStatusMessage = '';
   private lastExitError = '';
@@ -115,8 +116,20 @@ export class LspClient {
     return this.lastActivity;
   }
 
+  acquireLease(): () => void {
+    this.leases++;
+    this.touch();
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.leases--;
+      this.touch();
+    };
+  }
+
   get hasInFlightWork(): boolean {
-    return this.pending.size > 0 || this.diagWaiters.size > 0 || this.readyWaiters.size > 0;
+    return this.leases > 0 || this.pending.size > 0 || this.diagWaiters.size > 0 || this.readyWaiters.size > 0;
   }
 
   get isEvictable(): boolean {
@@ -147,8 +160,17 @@ export class LspClient {
     return this.serverStatusMessage;
   }
 
+  get hasActiveProgress(): boolean {
+    return this.activeProgress.size > 0;
+  }
+
   get isBusy(): boolean {
-    return this.activeProgress.size > 0 || this.serverStatus === 'Starting' || this.serverStatus === 'initializing';
+    if (this.hasActiveProgress) return true;
+    if (this.preset.id === 'jdtls') {
+      // jdtls can report Started (Ready) before starting another import phase.
+      return this.serverStatus !== 'ServiceReady' && this.serverStatus !== 'Error';
+    }
+    return this.serverStatus === 'Starting' || this.serverStatus === 'initializing';
   }
 
   get isReady(): boolean {
@@ -259,6 +281,9 @@ export class LspClient {
           ? `${this.serverStatus} (${this.serverStatusMessage})`
           : this.serverStatus,
       );
+    }
+    if (this.preset.id === 'jdtls' && this.serverStatus === 'Started') {
+      parts.push('waiting for ServiceReady');
     }
     for (const entry of this.activeProgress.values()) {
       const label = [entry.title, entry.message].filter(Boolean).join(': ');
@@ -617,6 +642,8 @@ export class LspClient {
         }
         if (typeof p.message === 'string') {
           this.serverStatusMessage = p.message;
+        } else if (this.preset.id === 'jdtls' && prev !== this.serverStatus) {
+          this.serverStatusMessage = '';
         }
         this.touch();
         if (prev !== this.serverStatus) {

@@ -22,11 +22,13 @@ export interface ManagedLspClient {
   readonly isReady: boolean;
   readonly hasInFlightWork: boolean;
   readonly isEvictable: boolean;
+  readonly hasActiveProgress?: boolean;
   readonly openDocumentCount: number;
   readonly totalDiagnosticCount: number;
   getProgressSummary(): string;
   waitForReady(timeoutMs: number): Promise<ReadyWaitResult>;
   touch(): void;
+  acquireLease?(): () => void;
   start(): Promise<void>;
   shutdown(): Promise<void>;
   syncDocument: LspClient['syncDocument'];
@@ -124,11 +126,19 @@ export class LspManager {
     if (reason || generation !== this.generation) throw new Error(reason ?? RESTART_MESSAGE);
   }
 
+  private canEvict(client: ManagedLspClient, idleLimit: number): boolean {
+    // Started alone is not ready, but must not reserve a slot forever.
+    return client.isEvictable || (
+      client.preset.id === 'jdtls' && client.status === 'Started' && client.idleMs >= idleLimit &&
+      !client.hasActiveProgress && !client.hasInFlightWork
+    );
+  }
+
   private startIdleReaper(): void {
     this.idleTimer = setInterval(() => {
       const idleLimit = this.getConfig().idleTimeoutMs;
       for (const [key, client] of this.clients.entries()) {
-        if (!client.isAlive || (client.isEvictable && client.idleMs >= idleLimit)) {
+        if (!client.isAlive || (client.idleMs >= idleLimit && this.canEvict(client, idleLimit))) {
           this.clients.delete(key);
           this.logger.info(`Reaping idle/dead LSP server: ${key}`);
           void this.trackStopping(client.preset.id, client.shutdown());
@@ -305,7 +315,8 @@ export class LspManager {
         };
       }
       if (opts?.syncIfBusy) {
-        void existing.syncDocument(filePath, matched.languageId, true).catch(() => undefined);
+        const release = existing.acquireLease?.();
+        void existing.syncDocument(filePath, matched.languageId, true).finally(release).catch(() => undefined);
       }
       return {
         state: 'indexing',
@@ -493,8 +504,9 @@ export class LspManager {
 
         // Find least-recently-used idle (evictable) instance.
         const evictable: Array<{ key: string; client: ManagedLspClient }> = [];
+        const idleLimit = this.getConfig().idleTimeoutMs;
         for (const [k, c] of this.clients.entries()) {
-          if (c.preset.id === preset.id && c.isEvictable) {
+          if (c.preset.id === preset.id && this.canEvict(c, idleLimit)) {
             evictable.push({ key: k, client: c });
           }
         }
