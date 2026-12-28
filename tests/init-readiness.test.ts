@@ -6,7 +6,7 @@ import { describe, it } from 'node:test';
 import { LspClient } from '../lsp-client.ts';
 import { activate } from '../main.ts';
 import { LspManager } from '../manager.ts';
-import { buildEnrichedPath, resolveExecutable } from '../servers.ts';
+import { BUILTIN_PRESETS, buildEnrichedPath, resolveExecutable } from '../servers.ts';
 import { readConfig } from '../config.ts';
 import type { PluginConfig, ServerPreset } from '../types.ts';
 
@@ -320,6 +320,36 @@ describe('initialize timeout, indexing readiness wait, and wait_for_ready', () =
     const reqIdx = keys.indexOf('requestTimeoutMs');
     assert.equal(keys[reqIdx + 1], 'initTimeoutMs');
     assert.equal(keys[reqIdx + 2], 'indexingWaitTimeoutMs');
+  });
+
+  it('reports only safe startup reasons, including split jdtls Java 21 launcher errors', async () => {
+    const logs: string[] = [];
+    const log = (...args: unknown[]) => { logs.push(args.join(' ')); };
+    for (const known of [true, false]) {
+      const script = `
+        process.stderr.write('TOKEN=secret arbitrary stderr ${known ? 'Exception: jdtls requires at ' : ''}');
+        setTimeout(() => {
+          process.stderr.write('least Java 21\\nJAVA_HOME=/secret/path', () => process.exit(1));
+        }, 10);
+      `;
+      const client = new LspClient({
+        preset: BUILTIN_PRESETS.find((p) => p.id === 'jdtls')!,
+        executable: process.execPath,
+        args: ['-e', script],
+        workspaceRoot: os.tmpdir(),
+        envPath: buildEnrichedPath(),
+        logger: { info: log, debug: log, warn: log, error: log },
+        requestTimeoutMs: 5000,
+      });
+      await assert.rejects(client.start(), (err: Error) => {
+        assert.match(err.message, known ? /jdtls requires Java 21.*jdtlsJavaHome/ : /exited .*code=1/);
+        assert.doesNotMatch(err.message, /secret|TOKEN|JAVA_HOME|arbitrary stderr/);
+        assert.ok(err.message.length < 150);
+        return true;
+      });
+      assert.equal(client.isAlive, false);
+    }
+    assert.doesNotMatch(logs.join('\n'), /secret|TOKEN|JAVA_HOME|arbitrary stderr/);
   });
 
   it('uses initTimeoutMs independently of requestTimeoutMs and cleans up pool slot on init timeout', async () => {

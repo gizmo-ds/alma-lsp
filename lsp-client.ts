@@ -79,7 +79,6 @@ export class LspClient {
   private diagWaiters = new Set<DiagWaiter>();
   private readyWaiters = new Set<ReadyWaiter>();
   private lastActivity = Date.now();
-  private stderrTail: string[] = [];
   private serverStatus = 'initializing';
   private serverStatusMessage = '';
   private lastExitError = '';
@@ -276,37 +275,50 @@ export class LspClient {
   async start(): Promise<void> {
     if (this.initialized && this.isAlive) return;
 
-    this.logger.info(`Starting LSP ${this.preset.id} (${this.executable} ${this.args.join(' ')}) in ${this.workspaceRoot}`);
+    this.logger.info(`Starting LSP ${this.preset.id}`);
 
-    const proc = spawn(this.executable, this.args, {
-      cwd: this.workspaceRoot,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      shell: false,
-      env: {
-        ...process.env,
-        PATH: this.envPath,
-      },
-    });
+    const processError = (err: NodeJS.ErrnoException) => {
+      const code = err.code && /^E[A-Z0-9_]{1,24}$/.test(err.code) ? ` (${err.code})` : '';
+      return new Error(`LSP ${this.preset.id} process error${code}`);
+    };
+    let proc: ChildProcessWithoutNullStreams;
+    try {
+      proc = spawn(this.executable, this.args, {
+        cwd: this.workspaceRoot,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        shell: false,
+        env: { ...process.env, PATH: this.envPath },
+      });
+    } catch (err) {
+      throw processError(err as NodeJS.ErrnoException);
+    }
     this.proc = proc;
 
     proc.stdout.on('data', (chunk: Buffer) => {
       this.handleStdout(chunk);
     });
 
+    // Launcher tracebacks may contain credentials. Recognize known failures across chunks, never echo stderr.
+    let stderrTail = '';
+    let startupHint = '';
     proc.stderr.on('data', (chunk: Buffer) => {
-      const text = chunk.toString('utf8').trim();
-      if (!text) return;
-      this.stderrTail.push(text);
-      if (this.stderrTail.length > 20) this.stderrTail.shift();
-      this.logger.debug(`[${this.preset.id}:stderr] ${text.slice(0, 300)}`);
+      if (this.initialized || startupHint || this.preset.id !== 'jdtls') return;
+      const text = stderrTail + chunk.toString('utf8');
+      if (/jdtls requires (?:at least )?Java 21\b/i.test(text)) {
+        startupHint = 'jdtls requires Java 21 or newer; set jdtlsJavaHome to a compatible JDK.';
+      }
+      stderrTail = text.slice(-64);
     });
 
-    proc.on('error', (err) => {
-      this.logger.error(`[${this.preset.id}] process error:`, err.message);
-      this.lastExitError = `LSP ${this.preset.id} process error: ${err.message}`;
-      this.rejectAllPending(new Error(this.lastExitError));
+    const onError = (err: Error) => {
+      const error = processError(err);
+      this.lastExitError = error.message;
+      this.logger.error(error.message);
+      this.rejectAllPending(error);
       this.notifyReadyWaiters();
-    });
+    };
+    proc.on('error', onError);
+    proc.stdin.on('error', onError);
 
     proc.on('exit', (code, signal) => {
       this.logger.info(`[${this.preset.id}] exited (code=${code}, signal=${signal})`);
@@ -416,8 +428,10 @@ export class LspClient {
       };
     } catch (err) {
       await this.shutdown();
+      if (startupHint) throw new Error(startupHint);
       throw err;
     }
+    stderrTail = '';
     this.serverCapabilities = result?.capabilities ?? {};
     this.sendNotification('initialized', {});
 
@@ -484,7 +498,9 @@ export class LspClient {
 
       if (msg.error && typeof msg.error === 'object') {
         const errObj = msg.error as { code?: number; message?: string };
-        pending.reject(new Error(`LSP ${pending.method} error (${errObj.code ?? '?'}): ${errObj.message ?? 'unknown'}`));
+        const code = Number.isSafeInteger(errObj.code) ? errObj.code : '?';
+        const detail = pending.method === 'initialize' ? '' : `: ${errObj.message ?? 'unknown'}`;
+        pending.reject(new Error(`LSP ${pending.method} error (${code})${detail}`));
       } else {
         pending.resolve(msg.result);
       }
