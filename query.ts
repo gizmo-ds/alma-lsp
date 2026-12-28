@@ -254,8 +254,9 @@ export async function executeQuery(
         return `Unsupported action: ${String(params.action)}`;
     }
   } catch (err) {
-    if (params.action !== 'wait_for_ready') throw err;
-    return `LSP readiness failed: ${err instanceof Error ? err.message : String(err)}`;
+    if (params.action !== 'wait_for_ready' && params.action !== 'diagnostics') throw err;
+    const label = params.action === 'wait_for_ready' ? 'readiness' : 'diagnostics';
+    return `LSP ${label} failed: ${err instanceof Error ? err.message : String(err)}`;
   } finally {
     release?.();
   }

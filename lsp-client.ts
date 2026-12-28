@@ -2,6 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { DiagnosticWaiter } from './diagnostics.ts';
 import type { Logger, LspDiagnostic, ReadyWaitResult, ServerPreset } from './types.ts';
 
 interface PendingRequest {
@@ -11,18 +12,13 @@ interface PendingRequest {
   timer: ReturnType<typeof setTimeout>;
 }
 
+const MAX_OPEN_DOCS = 128;
+
 interface OpenDocState {
   version: number;
-  languageId: string;
   content: string;
-}
-
-interface DiagWaiter {
-  uri: string;
-  resolve: (diags: LspDiagnostic[]) => void;
-  timeoutTimer: ReturnType<typeof setTimeout>;
-  debounceTimer: ReturnType<typeof setTimeout> | null;
-  debounceMs: number;
+  diagnostics?: LspDiagnostic[];
+  latestPull?: symbol;
 }
 
 interface ProgressEntry {
@@ -75,8 +71,9 @@ export class LspClient {
   private shutdownPromise: Promise<void> | null = null;
   private serverCapabilities: Record<string, unknown> = {};
   private openDocs = new Map<string, OpenDocState>();
-  private diagnostics = new Map<string, { items: LspDiagnostic[]; updatedAt: number }>();
-  private diagWaiters = new Set<DiagWaiter>();
+  private nextDocumentVersion = 1;
+  private documentSyncs = new Map<string, Promise<unknown>>();
+  private diagWaiters = new Set<DiagnosticWaiter>();
   private readyWaiters = new Set<ReadyWaiter>();
   private lastActivity = Date.now();
   private leases = 0;
@@ -143,8 +140,8 @@ export class LspClient {
 
   get totalDiagnosticCount(): number {
     let total = 0;
-    for (const entry of this.diagnostics.values()) {
-      total += entry.items.length;
+    for (const doc of this.openDocs.values()) {
+      total += doc.diagnostics?.length ?? 0;
     }
     return total;
   }
@@ -434,6 +431,7 @@ export class LspClient {
             dynamicRegistration: false,
           },
           publishDiagnostics: {
+            versionSupport: true,
             relatedInformation: true,
           },
           diagnostic: {
@@ -591,18 +589,19 @@ export class LspClient {
 
   private handleServerNotification(method: string, params: unknown): void {
     if (method === 'textDocument/publishDiagnostics' && params && typeof params === 'object') {
-      const p = params as { uri?: string; diagnostics?: LspDiagnostic[] };
-      if (!p.uri) return;
-      const normalizedUri = normalizeUri(p.uri);
-      const items = Array.isArray(p.diagnostics) ? p.diagnostics : [];
-      this.diagnostics.set(normalizedUri, { items, updatedAt: Date.now() });
-
+      const p = params as { uri?: string; version?: number; diagnostics?: LspDiagnostic[] };
+      if (typeof p.uri !== 'string' || !Array.isArray(p.diagnostics)) return;
+      const uri = normalizeUri(p.uri);
+      const doc = this.openDocs.get(uri);
+      if (!doc) return;
+      const stale = p.version !== undefined && p.version !== doc.version;
+      if (!stale) doc.diagnostics = p.diagnostics;
       for (const waiter of this.diagWaiters) {
-        if (waiter.uri === normalizedUri) {
-          if (waiter.debounceTimer) clearTimeout(waiter.debounceTimer);
-          waiter.debounceTimer = setTimeout(() => {
-            this.resolveDiagWaiter(waiter, items);
-          }, waiter.debounceMs);
+        if (waiter.uri !== uri || waiter.version !== doc.version) continue;
+        if (stale) {
+          waiter.failure = new Error(`Stale diagnostics for ${uri}: expected version ${doc.version}, got ${p.version}`);
+        } else {
+          waiter.publish(p.diagnostics);
         }
       }
       return;
@@ -687,19 +686,10 @@ export class LspClient {
     // Ignore window/logMessage, window/showMessage, etc.
   }
 
-  private resolveDiagWaiter(waiter: DiagWaiter, items: LspDiagnostic[]): void {
-    if (!this.diagWaiters.has(waiter)) return;
-    this.diagWaiters.delete(waiter);
-    clearTimeout(waiter.timeoutTimer);
-    if (waiter.debounceTimer) clearTimeout(waiter.debounceTimer);
-    waiter.resolve(items);
-  }
-
   private flushAllDiagWaiters(): void {
-    for (const waiter of Array.from(this.diagWaiters)) {
-      const current = this.diagnostics.get(waiter.uri)?.items ?? [];
-      this.resolveDiagWaiter(waiter, current);
-    }
+    clearTimeout(this.trimTimer);
+    const error = new Error(this.lastExitError || 'LSP stopped before diagnostics arrived');
+    for (const waiter of this.diagWaiters) waiter.fail(error);
   }
 
   private writeMessage(payload: Record<string, unknown>): void {
@@ -779,50 +769,94 @@ export class LspClient {
   async syncDocument(filePath: string, languageId: string, notifySave = false): Promise<{ uri: string; changed: boolean }> {
     const absPath = path.resolve(filePath);
     const uri = normalizeUri(pathToFileURL(absPath).toString());
-    const content = await fs.readFile(absPath, 'utf8');
-    const existing = this.openDocs.get(uri);
+    const changed = await this.syncFile(absPath, uri, languageId, notifySave);
+    return { uri, changed };
+  }
 
-    if (!existing) {
-      this.openDocs.set(uri, { version: 1, languageId, content });
-      this.sendNotification('textDocument/didOpen', {
-        textDocument: {
-          uri,
-          languageId,
-          version: 1,
-          text: content,
-        },
-      });
-      return { uri, changed: true };
-    }
-
-    if (existing.content !== content) {
-      const nextVersion = existing.version + 1;
-      existing.version = nextVersion;
-      existing.content = content;
-      this.sendNotification('textDocument/didChange', {
-        textDocument: { uri, version: nextVersion },
-        contentChanges: [{ text: content }],
-      });
-      if (notifySave) {
-        this.sendNotification('textDocument/didSave', {
-          textDocument: { uri },
-          text: content,
-        });
+  private async syncFile(file: string, uri: string, languageId: string, save: boolean, waiter?: DiagnosticWaiter) {
+    // Serialize reads too: an older, slower read must not roll back the server's text.
+    const previous = this.documentSyncs.get(uri);
+    const sync = (async () => {
+      if (previous) await previous.catch(() => undefined);
+      const signal = waiter?.controller.signal;
+      const content = await fs.readFile(file, { encoding: 'utf8', signal });
+      signal?.throwIfAborted();
+      if (this.disposed) throw new Error('LSP is shut down');
+      const existing = this.openDocs.get(uri);
+      const changed = !existing || existing.content !== content;
+      // Versions remain unique even if a closed URI is reopened.
+      const doc = changed ? { content, version: this.nextDocumentVersion++ } : existing;
+      this.openDocs.delete(uri);
+      this.openDocs.set(uri, doc);
+      if (waiter) waiter.version = doc.version;
+      if (changed) {
+        for (const other of this.diagWaiters) {
+          if (other.uri === uri && other.version !== undefined && other.version !== doc.version) {
+            other.fail(new Error(`Stale diagnostics: document changed for ${uri}`));
+          }
+        }
+        try {
+          if (!existing) {
+            this.sendNotification('textDocument/didOpen', {
+              textDocument: { uri, languageId, version: doc.version, text: content },
+            });
+          } else {
+            this.sendNotification('textDocument/didChange', {
+              textDocument: { uri, version: doc.version }, contentChanges: [{ text: content }],
+            });
+          }
+        } catch (err) {
+          if (existing) this.openDocs.set(uri, existing);
+          else this.openDocs.delete(uri);
+          throw err;
+        }
       }
-      return { uri, changed: true };
+      if (existing && save) this.sendNotification('textDocument/didSave', { textDocument: { uri }, text: content });
+      this.trimOpenDocs();
+      return changed;
+    })();
+    this.documentSyncs.set(uri, sync);
+    try {
+      return await sync;
+    } finally {
+      if (this.documentSyncs.get(uri) === sync) this.documentSyncs.delete(uri);
     }
+  }
 
-    if (notifySave) {
-      this.sendNotification('textDocument/didSave', {
-        textDocument: { uri },
-        text: content,
-      });
+  private trimTimer?: ReturnType<typeof setTimeout>;
+
+  private trimOpenDocs(): void {
+    if (this.openDocs.size <= MAX_OPEN_DOCS || this.disposed || this.lastExitError) return;
+    // Leases and arbitrary RPCs can span multiple documents (e.g. rename).
+    if (this.leases || this.pending.size || this.documentSyncs.size > 1) {
+      if (this.trimTimer) return;
+      this.trimTimer = setTimeout(() => {
+        this.trimTimer = undefined;
+        this.trimOpenDocs();
+      }, 1000);
+      this.trimTimer.unref();
+      return;
     }
-    return { uri, changed: false };
+    const waiting = new Set(Array.from(this.diagWaiters, (w) => w.uri));
+    for (const uri of this.openDocs.keys()) {
+      if (this.openDocs.size <= MAX_OPEN_DOCS) break;
+      if (this.documentSyncs.has(uri) || waiting.has(uri)) continue;
+      try {
+        this.sendNotification('textDocument/didClose', { textDocument: { uri } });
+        this.openDocs.delete(uri);
+      } catch {
+        break;
+      }
+    }
+  }
+
+  getDocumentSnapshot(uri: string): { content: string; version: number } | undefined {
+    const doc = this.openDocs.get(normalizeUri(uri));
+    return doc && { content: doc.content, version: doc.version };
   }
 
   getCachedDiagnostics(uri: string): LspDiagnostic[] {
-    return this.diagnostics.get(normalizeUri(uri))?.items ?? [];
+    return this.openDocs.get(normalizeUri(uri))?.diagnostics ?? [];
   }
 
   async getDiagnostics(
@@ -833,55 +867,57 @@ export class LspClient {
     const absPath = path.resolve(filePath);
     const uri = normalizeUri(pathToFileURL(absPath).toString());
 
-    // Register waiter BEFORE syncing so we never miss a fast publishDiagnostics notification
-    let waiterPromise: Promise<LspDiagnostic[]> | null = null;
-    if (opts.waitForUpdate) {
-      waiterPromise = new Promise<LspDiagnostic[]>((resolve) => {
-        const waiter: DiagWaiter = {
-          uri,
-          resolve,
-          debounceMs: opts.debounceMs,
-          debounceTimer: null,
-          timeoutTimer: setTimeout(() => {
-            const current = this.diagnostics.get(uri)?.items ?? [];
-            this.resolveDiagWaiter(waiter, current);
-          }, opts.timeoutMs),
-        };
-        this.diagWaiters.add(waiter);
-      });
-    }
-
-    const { changed } = await this.syncDocument(absPath, languageId, opts.notifySave ?? false);
-
-    // If server supports pull diagnostics (LSP 3.17), we can also query directly if nothing pushed yet
-    const supportsPull = Boolean(this.serverCapabilities.diagnosticProvider);
-
-    if (waiterPromise) {
-      const pushed = await waiterPromise;
-      if (pushed.length > 0 || !supportsPull) {
-        return pushed;
+    if (opts.timeoutMs <= 0) throw new Error(`LSP diagnostics timed out for ${uri}`);
+    const waiter = new DiagnosticWaiter(uri, opts.timeoutMs, opts.debounceMs);
+    this.diagWaiters.add(waiter);
+    let pullId: number | undefined;
+    try {
+      const sync = this.syncFile(absPath, uri, languageId, opts.notifySave ?? false, waiter);
+      await Promise.race([sync, waiter.result]);
+      const doc = this.openDocs.get(uri);
+      if (!doc || waiter.version !== doc.version) throw new Error(`Stale diagnostics for ${uri}`);
+      const remaining = Math.ceil(waiter.deadline - performance.now());
+      if (this.serverCapabilities.diagnosticProvider && !waiter.pushed && remaining > 0) {
+        const token = Symbol();
+        doc.latestPull = token;
+        pullId = this.nextId;
+        const pull = this.sendRequest<{ kind?: string; items?: LspDiagnostic[] }>(
+          'textDocument/diagnostic', { textDocument: { uri } }, remaining,
+        ).then((report) => {
+          if (waiter.pushed || performance.now() >= waiter.deadline) return waiter.result;
+          if (doc !== this.openDocs.get(uri) || doc.latestPull !== token) {
+            throw new Error(`Stale diagnostics: superseded pull for ${uri}`);
+          }
+          if (!Array.isArray(report?.items) || (report.kind !== undefined && report.kind !== 'full')) {
+            throw new Error(`LSP returned no full diagnostic report for ${uri}`);
+          }
+          doc.diagnostics = report.items;
+          return report.items;
+        }, (error: Error) => {
+          if (!opts.waitForUpdate && !waiter.pushed) throw error;
+          // A push-only fallback still has the remainder of the original budget.
+          waiter.failure ??= error;
+          return waiter.result;
+        });
+        return await Promise.race([pull, waiter.result]);
       }
-    } else if (!changed && this.diagnostics.has(uri)) {
-      return this.diagnostics.get(uri)!.items;
-    }
-
-    if (supportsPull) {
-      try {
-        const res = (await this.sendRequest(
-          'textDocument/diagnostic',
-          { textDocument: { uri } },
-          Math.min(opts.timeoutMs, 5000),
-        )) as { items?: LspDiagnostic[] };
-        if (Array.isArray(res?.items)) {
-          this.diagnostics.set(uri, { items: res.items, updatedAt: Date.now() });
-          return res.items;
+      if (!opts.waitForUpdate && !waiter.pushed) throw new Error(`No fresh diagnostics available for ${uri}`);
+      return await waiter.result;
+    } finally {
+      this.diagWaiters.delete(waiter);
+      waiter.dispose();
+      // A push, change or timeout may have won the race against an outstanding pull.
+      if (pullId !== undefined) {
+        const pending = this.pending.get(pullId);
+        if (pending?.method === 'textDocument/diagnostic') {
+          this.pending.delete(pullId);
+          clearTimeout(pending.timer);
+          pending.reject(new Error('Diagnostic request cancelled'));
+          try { this.sendNotification('$/cancelRequest', { id: pullId }); } catch { /* already closed */ }
         }
-      } catch {
-        // fall back to cached push diagnostics
       }
+      this.trimOpenDocs();
     }
-
-    return this.diagnostics.get(uri)?.items ?? [];
   }
 
   private rejectAllPending(err: Error): void {
