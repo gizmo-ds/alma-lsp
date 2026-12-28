@@ -61,6 +61,9 @@ describe('per-LSP binary path settings', () => {
     assert.ok(jdtlsIdx > keys.indexOf('injectSystemPrompt'));
     assert.equal(keys[jdtlsIdx + 1], 'jdtlsMaxInstances');
     assert.equal(keys[jdtlsIdx + 2], 'jdtlsMaxHeap');
+    assert.equal(keys[jdtlsIdx + 3], 'jdtlsJavaHome');
+    assert.equal(props.jdtlsJavaHome.type, 'string');
+    assert.equal(props.jdtlsJavaHome.default, '');
     assert.equal(keys[keys.length - 1], 'servers');
   });
 
@@ -135,6 +138,39 @@ describe('per-LSP binary path settings', () => {
     } finally {
       await manager.shutdownAll();
       await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('pins the launcher JVM only for jdtls and respects explicit --java-executable args', async (t) => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'alma-lsp-jdk-'));
+    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    const home = path.join(root, 'JDK 25');
+    const java = path.join(home, 'bin', process.platform === 'win32' ? 'java.exe' : 'java');
+    await fs.mkdir(path.dirname(java), { recursive: true });
+    const cfg = makeConfig({ jdtlsJavaHome: home, jdtlsPath: process.execPath, goplsPath: process.execPath });
+    const launched: LspClientOptions[] = [];
+    const manager = new LspManager(() => cfg, root, silentLogger, (opts) => {
+      launched.push(opts);
+      return makeFakeClient(opts);
+    });
+    t.after(() => manager.shutdownAll());
+    const startJava = () => manager.getClientForFile(path.join(root, 'Main.java'));
+
+    await manager.getClientForFile(path.join(root, 'main.go'));
+    assert.deepEqual(launched[0].args, ['serve']);
+    await assert.rejects(startJava, /jdtlsJavaHome.*file does not exist/);
+    await fs.writeFile(java, '', { mode: 0o755 });
+    cfg.jdtlsJavaHome = `  ${home}  `;
+    await startJava();
+    assert.equal(launched[1].args[0], `--java-executable=${java}`);
+    assert.equal(launched[1].args[1], '-data');
+
+    for (const args of [['--java-executable', java], [`--java-executable=${java}`], []]) {
+      await manager.restartAll();
+      cfg.servers.jdtls = { args };
+      cfg.jdtlsJavaHome = args.length ? path.join(root, 'missing') : '   ';
+      await startJava();
+      assert.deepEqual(launched.at(-1)!.args.slice(0, -2), args);
     }
   });
 

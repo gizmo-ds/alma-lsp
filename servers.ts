@@ -92,6 +92,16 @@ export function buildJdtlsArgs(ctx: {
 }): string[] {
   const extra: string[] = [];
 
+  // A mise shim can reset JAVA_HOME and PATH, but the launcher honors --java-executable first.
+  const javaHome = ctx.config.jdtlsJavaHome?.trim();
+  if (javaHome && !hasArgMatching(ctx.baseArgs, /^--java-executable(?:=|$)/)) {
+    const home = expandHomePath(javaHome);
+    if (!path.isAbsolute(home)) throw new Error('jdtlsJavaHome must be an absolute JDK directory or start with ~/');
+    const java = checkExplicitExecutable(path.join(home, 'bin', process.platform === 'win32' ? 'java.exe' : 'java'));
+    if (!java.executable) throw new Error(`Invalid jdtlsJavaHome: ${java.error}`);
+    extra.push(`--java-executable=${java.executable}`);
+  }
+
   const heap = parseJvmHeapToMb(ctx.config.jdtlsMaxHeap);
   if (heap && !hasArgMatching(ctx.baseArgs, /^(?:--jvm-arg=)?-Xmx/i)) {
     // jdtls launcher hardcodes -Xms1G before --jvm-arg; lower -Xms when max heap < 1G so HotSpot doesn't fail.

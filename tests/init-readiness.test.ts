@@ -288,13 +288,13 @@ describe('plugin settings and workspace isolation', () => {
   it('uses manifest bounds and preserves false and zero settings', () => {
     const values: Record<string, unknown> = {
       autoDiagnostics: false, indexingWaitTimeoutMs: 0, jdtlsMaxInstances: 99,
-      jdtlsPath: '  ~/my jdk  ', autoDiagnosticsSeverity: 'invalid',
+      jdtlsJavaHome: '  ~/my jdk  ', autoDiagnosticsSeverity: 'invalid',
     };
     const cfg = readConfig({ get: (key) => values[key] });
     assert.equal(cfg.autoDiagnostics, false);
     assert.equal(cfg.indexingWaitTimeoutMs, 0);
     assert.equal(cfg.jdtlsMaxInstances, 16);
-    assert.equal(cfg.jdtlsPath, '~/my jdk');
+    assert.equal(cfg.jdtlsJavaHome, '~/my jdk');
     assert.equal(cfg.autoDiagnosticsSeverity, 'warning');
     assert.equal(cfg.initTimeoutMs, 60000);
   });

@@ -182,6 +182,7 @@ export interface PluginConfig extends ServerPathSettings {
   injectSystemPrompt: boolean;
   jdtlsMaxInstances: number;
   jdtlsMaxHeap: string;
+  jdtlsJavaHome: string;
   servers: Record<string, CustomServerOverride>;
 }
 

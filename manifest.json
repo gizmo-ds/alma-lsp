@@ -122,6 +122,11 @@
           "default": "",
           "description": "jdtls (Java): optional JVM max heap per instance (e.g. '2G' or '2048m'; leave empty to keep default launcher behavior)."
         },
+        "jdtlsJavaHome": {
+          "type": "string",
+          "default": "",
+          "description": "jdtls (Java): optional JDK home directory for the server JVM only (supports ~/ and spaces). Leave empty for launcher defaults. An explicit --java-executable in servers.jdtls.args takes precedence."
+        },
         "goplsPath": {
           "type": "string",
           "default": "",
