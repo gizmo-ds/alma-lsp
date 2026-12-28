@@ -7,12 +7,14 @@ Language Server Protocol (LSP) code intelligence and automatic post-edit diagnos
 - **Single multi-action `lsp` tool** (`plugin--alma-lsp--lsp`) for low schema overhead:
   - `diagnostics`, `definition`, `type_definition`, `implementation`, `references`, `hover`
   - `document_symbols`, `workspace_symbols`, `incoming_calls`, `outgoing_calls`
-  - `rename` (dry-run preview by default; pass `apply: true` to write edits)
+  - `rename` (preview by default; `apply: true` writes text edits only within the server workspace)
   - `code_actions`, `wait_for_ready`, `status` / `servers`, `restart`
 - **Automatic post-edit diagnostics**: hooks `tool.didExecute` on built-in `Edit`, `Write`, `EditHashline`, and `MultiEdit` calls, syncs the edited file to its LSP server, and appends errors/warnings back to the tool result. Cold starts and indexing skip the wait. A diagnostics timeout is not a clean result: explicit queries report the failure, while automatic checks leave the edit result alone.
 - **Lazy lifecycle, indexing readiness & clean shutdown**: servers start on demand per `(server, workspaceRoot)` with a dedicated `initialize` handshake timeout (`initTimeoutMs`, default `60000` ms). Semantic queries wait briefly (up to `indexingWaitTimeoutMs`, default `30000` ms) while a server is importing/indexing instead of returning false empty results, and return current progress + a retry hint on timeout without killing the background server. Also enforces a shared cross-thread/subagent `jdtls` concurrency cap (default `2`) with LRU idle eviction, avoids idle reaping while indexing, and shuts down cleanly on plugin reload/unload or `app.willQuit`.
 - **Automatic relative-path resolution**: uses only the calling thread’s directory. If unavailable, supply an absolute `file` or `workspace`; automatic checks skip unresolved relative paths. For nested workspaces, the deepest matching server root wins.
 - **Command palette**: `LSP: Show Server Status` (`alma-lsp.status`) and `LSP: Restart All Servers` (`alma-lsp.restartAll`).
+
+Rename checks all targets, ranges and available document snapshots before writing. Unsupported resource operations (create, delete or move) are rejected. Each file is replaced atomically; a later failure triggers a best-effort rollback that leaves concurrent changes alone.
 
 ## Built-in Language Server Presets
 

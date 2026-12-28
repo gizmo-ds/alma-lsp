@@ -32,6 +32,7 @@ export interface ManagedLspClient {
   start(): Promise<void>;
   shutdown(): Promise<void>;
   syncDocument: LspClient['syncDocument'];
+  getDocumentSnapshot?: LspClient['getDocumentSnapshot'];
   getCachedDiagnostics: LspClient['getCachedDiagnostics'];
   getDiagnostics: LspClient['getDiagnostics'];
   sendRequest: LspClient['sendRequest'];

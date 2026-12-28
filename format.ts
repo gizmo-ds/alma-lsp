@@ -14,10 +14,10 @@ import type {
   LspMarkedString,
   LspRange,
   LspSymbolInformation,
-  LspTextEdit,
-  LspWorkspaceEdit,
   SeverityFilter,
 } from './types.ts';
+
+export { handleWorkspaceEdit } from './workspace-edit.ts';
 
 const SEVERITY_LABELS: Record<number, string> = {
   1: 'Error',
@@ -301,94 +301,4 @@ export function formatCodeActions(actions: Array<LspCodeAction | LspCommand> | n
   });
 
   return `${actions.length} code action(s):\n${lines.join('\n')}`;
-}
-
-function collectEditsByFile(edit: LspWorkspaceEdit): Map<string, LspTextEdit[]> {
-  const byFile = new Map<string, LspTextEdit[]>();
-  const push = (uri: string, edits: LspTextEdit[]) => {
-    const fsPath = uriToFsPath(uri);
-    const list = byFile.get(fsPath) ?? [];
-    list.push(...edits);
-    byFile.set(fsPath, list);
-  };
-
-  if (edit.documentChanges) {
-    for (const change of edit.documentChanges) {
-      if ('textDocument' in change && Array.isArray(change.edits)) {
-        push(change.textDocument.uri, change.edits);
-      }
-    }
-  } else if (edit.changes) {
-    for (const [uri, edits] of Object.entries(edit.changes)) {
-      push(uri, edits);
-    }
-  }
-
-  return byFile;
-}
-
-function applyTextEditsToContent(content: string, edits: LspTextEdit[]): string {
-  const lineOffsets: number[] = [0];
-  for (let i = 0; i < content.length; i++) {
-    if (content[i] === '\n') lineOffsets.push(i + 1);
-  }
-
-  const posToOffset = (line: number, character: number): number => {
-    const clampedLine = Math.max(0, Math.min(line, lineOffsets.length - 1));
-    return Math.min(content.length, lineOffsets[clampedLine] + character);
-  };
-
-  // Sort edits bottom-up so earlier offsets remain valid
-  const sorted = [...edits].sort((a, b) => {
-    const lineDiff = b.range.start.line - a.range.start.line;
-    if (lineDiff !== 0) return lineDiff;
-    return b.range.start.character - a.range.start.character;
-  });
-
-  let result = content;
-  for (const e of sorted) {
-    const start = posToOffset(e.range.start.line, e.range.start.character);
-    const end = posToOffset(e.range.end.line, e.range.end.character);
-    result = result.slice(0, start) + e.newText + result.slice(end);
-  }
-  return result;
-}
-
-export async function handleWorkspaceEdit(
-  edit: LspWorkspaceEdit | null | undefined,
-  apply: boolean,
-  workspaceRoot?: string,
-): Promise<{ text: string; modifiedFiles: string[] }> {
-  if (!edit) return { text: 'Rename produced no edits.', modifiedFiles: [] };
-
-  const byFile = collectEditsByFile(edit);
-  if (byFile.size === 0) return { text: 'Rename produced no edits.', modifiedFiles: [] };
-
-  const summaryLines: string[] = [];
-  const modifiedFiles: string[] = [];
-  let totalEdits = 0;
-
-  for (const [filePath, edits] of byFile.entries()) {
-    totalEdits += edits.length;
-    const display = uriToDisplayPath(filePath, workspaceRoot);
-    const locs = edits
-      .slice(0, 10)
-      .map((e) => `${e.range.start.line + 1}:${e.range.start.character + 1}`)
-      .join(', ');
-    const more = edits.length > 10 ? ` (+${edits.length - 10} more)` : '';
-    summaryLines.push(`- ${display}: ${edits.length} edit(s) at ${locs}${more}`);
-
-    if (apply) {
-      const content = await fs.readFile(filePath, 'utf8');
-      const updated = applyTextEditsToContent(content, edits);
-      await fs.writeFile(filePath, updated, 'utf8');
-      modifiedFiles.push(filePath);
-    }
-  }
-
-  const verb = apply ? 'Applied' : 'Dry-run preview (pass apply=true to write)';
-  return {
-    text: `${verb}: ${totalEdits} edit(s) across ${byFile.size} file(s):\n${summaryLines.join('\n')}`,
-    modifiedFiles,
-  };
 }

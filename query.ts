@@ -226,13 +226,13 @@ export async function executeQuery(
           position,
           newName: params.new_name,
         });
-        const outcome = await handleWorkspaceEdit(edit, Boolean(params.apply), workspaceRoot);
-        // Sync modified files back to LSP
-        for (const modFile of outcome.modifiedFiles) {
-          const modResolved = await manager.getClientForFile(modFile, workspaceRoot);
-          if (modResolved) {
-            await modResolved.client.syncDocument(modFile, modResolved.languageId, true).catch(() => undefined);
-          }
+        const outcome = await handleWorkspaceEdit(edit, params.apply === true, workspaceRoot, (uri) =>
+          client.getDocumentSnapshot?.(uri),
+        );
+        for (const file of outcome.modifiedFiles) {
+          // Keep the server that produced the edit in sync, even in nested projects.
+          const language = client.preset.languageIds[path.extname(file).toLowerCase()] ?? languageId;
+          await client.syncDocument(file, language, true).catch(() => undefined);
         }
         return outcome.text;
       }
