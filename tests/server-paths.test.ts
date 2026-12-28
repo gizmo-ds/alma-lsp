@@ -6,35 +6,11 @@ import { describe, it } from 'node:test';
 import type { LspClientOptions } from '../lsp-client.ts';
 import { LspManager, type ManagedLspClient } from '../manager.ts';
 import { BUILTIN_SERVER_PATH_KEYS, expandHomePath, getMergedPresets } from '../servers.ts';
+import { readConfig } from '../config.ts';
 import type { PluginConfig } from '../types.ts';
 
 function makeConfig(overrides: Partial<PluginConfig> = {}): PluginConfig {
-  return {
-    enabled: true,
-    autoDiagnostics: true,
-    autoDiagnosticsTimeoutMs: 2500,
-    autoDiagnosticsDebounceMs: 350,
-    autoDiagnosticsSeverity: 'warning',
-    requestTimeoutMs: 15000,
-    initTimeoutMs: 60000,
-    indexingWaitTimeoutMs: 30000,
-    idleTimeoutMs: 600000,
-    injectSystemPrompt: true,
-    jdtlsMaxInstances: 2,
-    jdtlsMaxHeap: '',
-    jdtlsPath: '',
-    goplsPath: '',
-    vtslsPath: '',
-    typescriptLanguageServerPath: '',
-    yamlLanguageServerPath: '',
-    rustAnalyzerPath: '',
-    basedpyrightPath: '',
-    pyrightPath: '',
-    clangdPath: '',
-    luaLanguageServerPath: '',
-    servers: {},
-    ...overrides,
-  };
+  return { ...readConfig(), ...overrides };
 }
 
 const silentLogger = { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} };

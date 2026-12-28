@@ -7,6 +7,7 @@ import { LspClient } from '../lsp-client.ts';
 import { activate } from '../main.ts';
 import { LspManager } from '../manager.ts';
 import { buildEnrichedPath, resolveExecutable } from '../servers.ts';
+import { readConfig } from '../config.ts';
 import type { PluginConfig, ServerPreset } from '../types.ts';
 
 function delay(ms: number): Promise<void> {
@@ -14,32 +15,7 @@ function delay(ms: number): Promise<void> {
 }
 
 function makeConfig(overrides: Partial<PluginConfig> = {}): PluginConfig {
-  return {
-    enabled: true,
-    autoDiagnostics: true,
-    autoDiagnosticsTimeoutMs: 2500,
-    autoDiagnosticsDebounceMs: 80,
-    autoDiagnosticsSeverity: 'warning',
-    requestTimeoutMs: 15000,
-    initTimeoutMs: 60000,
-    indexingWaitTimeoutMs: 30000,
-    idleTimeoutMs: 600000,
-    injectSystemPrompt: true,
-    jdtlsMaxInstances: 2,
-    jdtlsMaxHeap: '',
-    jdtlsPath: '',
-    goplsPath: '',
-    vtslsPath: '',
-    typescriptLanguageServerPath: '',
-    yamlLanguageServerPath: '',
-    rustAnalyzerPath: '',
-    basedpyrightPath: '',
-    pyrightPath: '',
-    clangdPath: '',
-    luaLanguageServerPath: '',
-    servers: {},
-    ...overrides,
-  };
+  return { ...readConfig(), autoDiagnosticsDebounceMs: 80, ...overrides };
 }
 
 const silentLogger = { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} };
@@ -307,6 +283,22 @@ function createPluginHarness(settingsMap: Record<string, unknown>, storagePath: 
     },
   };
 }
+
+describe('plugin settings and workspace isolation', () => {
+  it('uses manifest bounds and preserves false and zero settings', () => {
+    const values: Record<string, unknown> = {
+      autoDiagnostics: false, indexingWaitTimeoutMs: 0, jdtlsMaxInstances: 99,
+      jdtlsPath: '  ~/my jdk  ', autoDiagnosticsSeverity: 'invalid',
+    };
+    const cfg = readConfig({ get: (key) => values[key] });
+    assert.equal(cfg.autoDiagnostics, false);
+    assert.equal(cfg.indexingWaitTimeoutMs, 0);
+    assert.equal(cfg.jdtlsMaxInstances, 16);
+    assert.equal(cfg.jdtlsPath, '~/my jdk');
+    assert.equal(cfg.autoDiagnosticsSeverity, 'warning');
+    assert.equal(cfg.initTimeoutMs, 60000);
+  });
+});
 
 describe('initialize timeout, indexing readiness wait, and wait_for_ready', () => {
   it('declares initTimeoutMs (60s default) and indexingWaitTimeoutMs (30s default) in manifest.json', async () => {

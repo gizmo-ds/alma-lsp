@@ -1,5 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { readBoundedNumber, readConfig } from './config.ts';
 import {
   filterDiagnostics,
   formatCallHierarchy,
@@ -26,9 +27,7 @@ import type {
   LspLocationLink,
   LspSymbolInformation,
   LspWorkspaceEdit,
-  PluginConfig,
   ReadyWaitResult,
-  SeverityFilter,
 } from './types.ts';
 
 const SYSTEM_PROMPT_HINT =
@@ -54,32 +53,6 @@ function extractWorkspaceFromSystemPrompt(systemPrompt: string): string | null {
   }
   return null;
 }
-
-const DEFAULT_CONFIG: PluginConfig = {
-  enabled: true,
-  autoDiagnostics: true,
-  autoDiagnosticsTimeoutMs: 2500,
-  autoDiagnosticsDebounceMs: 350,
-  autoDiagnosticsSeverity: 'warning',
-  requestTimeoutMs: 15000,
-  initTimeoutMs: 60000,
-  indexingWaitTimeoutMs: 30000,
-  idleTimeoutMs: 600000,
-  injectSystemPrompt: true,
-  jdtlsMaxInstances: 2,
-  jdtlsMaxHeap: '',
-  jdtlsPath: '',
-  goplsPath: '',
-  vtslsPath: '',
-  typescriptLanguageServerPath: '',
-  yamlLanguageServerPath: '',
-  rustAnalyzerPath: '',
-  basedpyrightPath: '',
-  pyrightPath: '',
-  clangdPath: '',
-  luaLanguageServerPath: '',
-  servers: {},
-};
 
 interface LspToolParams {
   action:
@@ -109,58 +82,6 @@ interface LspToolParams {
   include_declaration?: boolean;
   max_results?: number;
   timeout_ms?: number;
-}
-
-function readBoundedNumber(raw: unknown, fallback: number, min: number, max: number): number {
-  if (raw === undefined || raw === null || raw === '') return fallback;
-  const num = Number(raw);
-  if (!Number.isFinite(num)) return fallback;
-  return Math.max(min, Math.min(max, Math.floor(num)));
-}
-
-function readConfig(context: any): PluginConfig {
-  const s = context.settings;
-  const severity = s?.get?.('autoDiagnosticsSeverity', DEFAULT_CONFIG.autoDiagnosticsSeverity);
-  const validSeverity: SeverityFilter =
-    severity === 'error' || severity === 'warning' || severity === 'all' ? severity : 'warning';
-
-  return {
-    enabled: Boolean(s?.get?.('enabled', DEFAULT_CONFIG.enabled)),
-    autoDiagnostics: Boolean(s?.get?.('autoDiagnostics', DEFAULT_CONFIG.autoDiagnostics)),
-    autoDiagnosticsTimeoutMs: Number(s?.get?.('autoDiagnosticsTimeoutMs', DEFAULT_CONFIG.autoDiagnosticsTimeoutMs)) || 2500,
-    autoDiagnosticsDebounceMs: Number(s?.get?.('autoDiagnosticsDebounceMs', DEFAULT_CONFIG.autoDiagnosticsDebounceMs)) || 350,
-    autoDiagnosticsSeverity: validSeverity,
-    requestTimeoutMs: Number(s?.get?.('requestTimeoutMs', DEFAULT_CONFIG.requestTimeoutMs)) || 15000,
-    initTimeoutMs: readBoundedNumber(
-      s?.get?.('initTimeoutMs', DEFAULT_CONFIG.initTimeoutMs),
-      DEFAULT_CONFIG.initTimeoutMs,
-      5000,
-      300000,
-    ),
-    indexingWaitTimeoutMs: readBoundedNumber(
-      s?.get?.('indexingWaitTimeoutMs', DEFAULT_CONFIG.indexingWaitTimeoutMs),
-      DEFAULT_CONFIG.indexingWaitTimeoutMs,
-      0,
-      300000,
-    ),
-    idleTimeoutMs: Number(s?.get?.('idleTimeoutMs', DEFAULT_CONFIG.idleTimeoutMs)) || 600000,
-    injectSystemPrompt: Boolean(s?.get?.('injectSystemPrompt', DEFAULT_CONFIG.injectSystemPrompt)),
-    jdtlsMaxInstances: Math.max(1, Math.min(16, Math.floor(Number(s?.get?.('jdtlsMaxInstances', DEFAULT_CONFIG.jdtlsMaxInstances)) || 2))),
-    jdtlsMaxHeap: String(s?.get?.('jdtlsMaxHeap', DEFAULT_CONFIG.jdtlsMaxHeap) ?? '').trim(),
-    jdtlsPath: String(s?.get?.('jdtlsPath', DEFAULT_CONFIG.jdtlsPath) ?? '').trim(),
-    goplsPath: String(s?.get?.('goplsPath', DEFAULT_CONFIG.goplsPath) ?? '').trim(),
-    vtslsPath: String(s?.get?.('vtslsPath', DEFAULT_CONFIG.vtslsPath) ?? '').trim(),
-    typescriptLanguageServerPath: String(
-      s?.get?.('typescriptLanguageServerPath', DEFAULT_CONFIG.typescriptLanguageServerPath) ?? '',
-    ).trim(),
-    yamlLanguageServerPath: String(s?.get?.('yamlLanguageServerPath', DEFAULT_CONFIG.yamlLanguageServerPath) ?? '').trim(),
-    rustAnalyzerPath: String(s?.get?.('rustAnalyzerPath', DEFAULT_CONFIG.rustAnalyzerPath) ?? '').trim(),
-    basedpyrightPath: String(s?.get?.('basedpyrightPath', DEFAULT_CONFIG.basedpyrightPath) ?? '').trim(),
-    pyrightPath: String(s?.get?.('pyrightPath', DEFAULT_CONFIG.pyrightPath) ?? '').trim(),
-    clangdPath: String(s?.get?.('clangdPath', DEFAULT_CONFIG.clangdPath) ?? '').trim(),
-    luaLanguageServerPath: String(s?.get?.('luaLanguageServerPath', DEFAULT_CONFIG.luaLanguageServerPath) ?? '').trim(),
-    servers: (s?.get?.('servers', DEFAULT_CONFIG.servers) ?? {}) as PluginConfig['servers'],
-  };
 }
 
 function resolveFilePath(rawFile: string, fallbackBase?: string): string {
@@ -262,7 +183,7 @@ function appendDiagnosticsToToolResult(result: unknown, diagText: string): unkno
 export async function activate(context: any) {
   const logger: Logger = context.logger ?? console;
   const storagePath: string = context.storagePath ?? path.join(process.cwd(), '.alma-lsp-storage');
-  const getConfig = () => readConfig(context);
+  const getConfig = () => readConfig(context.settings);
   const manager = new LspManager(getConfig, storagePath, logger);
 
   // Alma's plugin context.workspace.rootPath is undefined and tool execute ctx has empty threadId,

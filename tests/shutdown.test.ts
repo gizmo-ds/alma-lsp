@@ -6,7 +6,8 @@ import { describe, it } from 'node:test';
 import { LspClient } from '../lsp-client.ts';
 import { LspManager } from '../manager.ts';
 import { buildEnrichedPath } from '../servers.ts';
-import type { PluginConfig, ServerPreset } from '../types.ts';
+import { readConfig } from '../config.ts';
+import type { ServerPreset } from '../types.ts';
 
 const silentLogger = { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} };
 
@@ -180,29 +181,12 @@ describe('LspClient graceful shutdown sequence', () => {
     const javaFile = path.join(javaDir, 'Main.java');
     await fs.writeFile(javaFile, 'class Main {}\n');
 
-    const cfg: PluginConfig = {
-      enabled: true,
-      autoDiagnostics: true,
-      autoDiagnosticsTimeoutMs: 2500,
-      autoDiagnosticsDebounceMs: 350,
-      autoDiagnosticsSeverity: 'warning',
+    const cfg = {
+      ...readConfig(),
       requestTimeoutMs: 5000,
       initTimeoutMs: 5000,
       indexingWaitTimeoutMs: 5000,
-      idleTimeoutMs: 600000,
-      injectSystemPrompt: true,
       jdtlsMaxInstances: 1,
-      jdtlsMaxHeap: '',
-      jdtlsPath: '',
-      goplsPath: '',
-      vtslsPath: '',
-      typescriptLanguageServerPath: '',
-      yamlLanguageServerPath: '',
-      rustAnalyzerPath: '',
-      basedpyrightPath: '',
-      pyrightPath: '',
-      clangdPath: '',
-      luaLanguageServerPath: '',
       servers: {
         jdtls: {
           command: process.execPath,
