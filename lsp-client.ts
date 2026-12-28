@@ -95,9 +95,10 @@ export class LspClient {
     this.logger = opts.logger;
     this.requestTimeoutMs = opts.requestTimeoutMs;
     this.initTimeoutMs = opts.initTimeoutMs ?? 60000;
-    this.shutdownTimeoutMs = opts.shutdownTimeoutMs ?? 3000;
-    this.exitTimeoutMs = opts.exitTimeoutMs ?? 1500;
-    this.sigtermTimeoutMs = opts.sigtermTimeoutMs ?? 500;
+    // 2.2s including the final 300ms SIGKILL wait, within Alma's 3s quit budget.
+    this.shutdownTimeoutMs = opts.shutdownTimeoutMs ?? 1000;
+    this.exitTimeoutMs = opts.exitTimeoutMs ?? 500;
+    this.sigtermTimeoutMs = opts.sigtermTimeoutMs ?? 400;
   }
 
   get pid(): number | undefined {
@@ -105,7 +106,7 @@ export class LspClient {
   }
 
   get isAlive(): boolean {
-    return !this.disposed && this.proc !== null && this.proc.exitCode === null && !this.proc.killed;
+    return !this.disposed && this.proc !== null && !hasExited(this.proc) && !this.proc.killed;
   }
 
   get idleMs(): number {
@@ -908,7 +909,7 @@ export class LspClient {
     const shutdownErr = new Error(`LSP ${this.preset.id} shut down`);
     this.rejectAllPending(shutdownErr);
 
-    if (!proc || proc.exitCode !== null) {
+    if (!proc || hasExited(proc)) {
       this.proc = null;
       this.initialized = false;
       return;
@@ -921,14 +922,14 @@ export class LspClient {
         } catch {
           // shutdown request timed out or failed; still attempt exit notification
         }
-        if (proc.exitCode === null && proc.stdin.writable) {
+        if (!hasExited(proc) && proc.stdin.writable) {
           try {
             this.writeMessage({ jsonrpc: '2.0', method: 'exit', params: null });
           } catch {
             // ignore
           }
         }
-        if (proc.exitCode === null) {
+        if (!hasExited(proc)) {
           await waitForExit(proc, this.exitTimeoutMs);
         }
       }
@@ -936,7 +937,7 @@ export class LspClient {
       this.rejectAllPending(shutdownErr);
     }
 
-    if (proc.exitCode === null) {
+    if (!hasExited(proc)) {
       try {
         proc.kill('SIGTERM');
       } catch {
@@ -944,7 +945,7 @@ export class LspClient {
       }
       await waitForExit(proc, this.sigtermTimeoutMs);
     }
-    if (proc.exitCode === null) {
+    if (!hasExited(proc)) {
       try {
         proc.kill('SIGKILL');
       } catch {
@@ -966,8 +967,12 @@ export function normalizeUri(uri: string): string {
   }
 }
 
+function hasExited(proc: ChildProcessWithoutNullStreams): boolean {
+  return proc.exitCode !== null || proc.signalCode !== null;
+}
+
 function waitForExit(proc: ChildProcessWithoutNullStreams, ms: number): Promise<void> {
-  if (proc.exitCode !== null) return Promise.resolve();
+  if (hasExited(proc)) return Promise.resolve();
   return new Promise((resolve) => {
     const timer = setTimeout(() => {
       proc.off('exit', onExit);

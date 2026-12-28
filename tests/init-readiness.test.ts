@@ -674,6 +674,16 @@ describe('initialize timeout, indexing readiness wait, and wait_for_ready', () =
     assert.equal(replacement.isAlive, false);
   });
 
+  it('wakes readiness waiters immediately on signal-only process exit', async (t) => {
+    const { client } = await startControlledClient(t);
+    const waiting = client.waitForReady(5000);
+    process.kill(client.pid!, 'SIGKILL');
+    const result = await waiting;
+    assert.equal(result.state, 'exited');
+    assert.match(result.error!, /SIGKILL/);
+    assert.equal(client.isAlive, false);
+  });
+
   it('still accepts Started without ServiceReady for other servers', async (t) => {
     const { client, status } = await startControlledClient(t, 'gopls');
     await status('Starting');

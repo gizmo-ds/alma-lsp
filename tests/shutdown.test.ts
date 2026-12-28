@@ -168,6 +168,30 @@ describe('LspClient graceful shutdown sequence', () => {
     }
   });
 
+  it('finishes default shutdown within Alma’s 3s quit budget even when SIGTERM is ignored', async (t) => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'alma-lsp-quit-'));
+    const script = path.join(root, 'server.mjs');
+    const logFile = path.join(root, 'events.jsonl');
+    await fs.writeFile(script, RECORDING_LSP_SOURCE);
+    const preset = makePreset(script, { logFile, hangShutdown: true, hangExit: true, trapSigterm: true });
+    const client = new LspClient({
+      preset, executable: process.execPath, args: preset.args, workspaceRoot: root,
+      envPath: buildEnrichedPath(), logger: silentLogger, requestTimeoutMs: 5000,
+    });
+    t.after(async () => {
+      await client.shutdown();
+      await fs.rm(root, { recursive: true, force: true });
+    });
+    await client.start();
+    const pid = client.pid!;
+    const start = performance.now();
+    await client.shutdown();
+    const elapsed = performance.now() - start;
+    assert.ok(elapsed < 3000, `shutdown took ${elapsed}ms`);
+    assert.equal(isPidAlive(pid), false);
+    assert.ok((await readEvents(logFile)).includes('sigterm-trapped'));
+  });
+
   it('escalates to SIGTERM and SIGKILL when a hung server ignores shutdown/exit and releases jdtls pool slot', async () => {
     const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'alma-lsp-shutdown-hang-'));
     const storage = path.join(tmpRoot, 'storage');
