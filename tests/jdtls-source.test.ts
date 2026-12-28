@@ -102,6 +102,54 @@ describe('jdtls workspace source preference for definitions', () => {
     }
   });
 
+  it('ranks implementation sources first without applying definition filtering to other targets', async () => {
+    const root = '/tmp/impl';
+    const client = makeStubClient({ workspaceRoot: root });
+    const params = { textDocument: { uri: 'file:///tmp/impl/Base.java' }, position: { line: 1, character: 0 } };
+    const local = makeLocation('file:///tmp/impl/src/main/java/app/Service.java', 7);
+    const generated = makeLocation('file:///tmp/impl/build/generated/Adapter.java', 3);
+    const jar = makeLocation('jdt://contents/lib.jar/dep/Service.class', 8);
+    const compiled = makeLocation('file:///tmp/impl/bin/main/other/Service.class');
+    const external = makeLocation('file:///other/Service.java', 9);
+    const mixed = [jar, generated, compiled, external, local];
+    assert.deepEqual(
+      await resolveJdtlsDefinitionResult(client, 'textDocument/implementation', params, mixed, root),
+      [local, generated, jar, compiled, external],
+    );
+    for (const method of ['textDocument/definition', 'textDocument/typeDefinition'] as const) {
+      assert.deepEqual(await resolveJdtlsDefinitionResult(client, method, params, mixed, root), [local, external]);
+    }
+  });
+
+  it('merges partial implementation retries by target URI and selection range, not filename', async (t) => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'alma-lsp-jdtls-impl-'));
+    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    const file = path.join(root, 'src/main/java/app/Service.java');
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(file, 'package app;\npublic class Service { static class Nested {} }\n');
+    const link = (targetUri: string, line: number) => ({
+      targetUri,
+      targetRange: makeLocation(targetUri).range,
+      targetSelectionRange: makeLocation(targetUri, line).range,
+    });
+    const source = link(pathToFileURL(file).toString(), 1);
+    const nested = link('jdt://contents/project/app/Service$Nested.class', 0);
+    const dep = link('jdt://contents/lib.jar/dep/Service.class', 5);
+    const other = link(dep.targetUri, 10);
+    const client = makeStubClient({
+      workspaceRoot: root,
+      onRequest: async (method) => method === 'textDocument/implementation' ? [{ ...dep }, source] : null,
+    });
+    const result = await resolveJdtlsDefinitionResult(
+      client,
+      'textDocument/implementation',
+      { textDocument: { uri: 'file:///Base.java' }, position: { line: 1, character: 0 } },
+      [dep, nested, other],
+      root,
+    );
+    assert.deepEqual(result, [source, dep, nested, other]);
+  });
+
   it('parses workspace .class and project jdt:// URIs while ignoring external JAR dependencies', () => {
     const root = '/tmp/smsn-mod';
     assert.deepEqual(

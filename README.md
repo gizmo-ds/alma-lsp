@@ -33,7 +33,7 @@ Servers are only started when their binary is found on `PATH` (including `~/.loc
 | `clangd` | `clangd` | `.c`, `.cc`, `.cpp`, `.cxx`, `.h`, `.hh`, `.hpp`, `.hxx` | `--background-index` |
 | `lua-language-server` | `lua-language-server` | `.lua` | `.luarc.json` |
 
-For `jdtls`, `wait_for_ready` and semantic queries wait for `ServiceReady` **and** for all reported progress to finish. `Started (Ready)` can precede another Gradle import phase. If your server only sends `Started`, waits will time out with `waiting for ServiceReady`; check the server version before raising timeouts. Without progress or pending work, such instances can be reclaimed after `idleTimeoutMs`.
+For `jdtls`, `wait_for_ready` and semantic queries wait for `ServiceReady` **and** for all reported progress to finish. `Started (Ready)` can precede another Gradle import phase. If your server only sends `Started`, waits will time out with `waiting for ServiceReady`; check the server version before raising timeouts. Without progress or pending work, such instances can be reclaimed after `idleTimeoutMs`. Implementation queries rank workspace sources first without hiding other implementations.
 
 ## Installation
 

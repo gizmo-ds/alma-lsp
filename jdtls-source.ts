@@ -216,9 +216,29 @@ export async function findUniqueWorkspaceJavaSource(
   return verified.length === 1 ? verified[0] : null;
 }
 
+// Implementations can share a file or outer class. Only merge identical navigation targets.
+function mergeImplementations(initial: LocationResult, workspaceRoot: string, retried?: LocationResult): LocationResult {
+  const sources = [];
+  const generated = [];
+  const others = [];
+  const seen = new Set<string>();
+  for (const item of [...toLocationArray(initial), ...toLocationArray(retried)]) {
+    const uri = getItemUri(item);
+    const { start, end } = 'targetUri' in item ? item.targetSelectionRange ?? item.targetRange : item.range;
+    const key = JSON.stringify([uri, start.line, start.character, end.line, end.character]);
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    if (!isWorkspaceJavaSourceUri(uri, workspaceRoot)) others.push(item);
+    else if (isGeneratedOrBuildSourcePath(fileURLToPath(uri), workspaceRoot)) generated.push(item);
+    else sources.push(item);
+  }
+  return [...sources, ...generated, ...others] as LspLocation[] | LspLocationLink[];
+}
+
 /**
  * For jdtls definition/typeDefinition/implementation queries:
- * 1. Prefer workspace .java sources when mixed with compiled .class / jdt:// results.
+ * 1. Prefer workspace .java sources; rank rather than discard other implementations.
  * 2. When only compiled artifacts are returned and a unique workspace .java file can be
  *    reliably matched by exact package + top-level class name, open it in jdtls (didOpen)
  *    and re-query so jdtls returns the authoritative source path and line/column.
@@ -231,12 +251,12 @@ export async function resolveJdtlsDefinitionResult(
   initialResult: LocationResult,
   workspaceRoot: string,
 ): Promise<LocationResult> {
-  const preferred = preferWorkspaceSourceLocations(initialResult, workspaceRoot);
-  const items = toLocationArray(preferred);
-  if (items.length === 0) return preferred;
-
+  const implementation = method === 'textDocument/implementation';
+  const items = toLocationArray(initialResult);
   if (items.some((item) => isWorkspaceJavaSourceUri(getItemUri(item), workspaceRoot))) {
-    return preferred;
+    return implementation
+      ? mergeImplementations(initialResult, workspaceRoot)
+      : preferWorkspaceSourceLocations(initialResult, workspaceRoot);
   }
 
   const identities = new Map<string, JavaClassIdentity>();
@@ -267,10 +287,11 @@ export async function resolveJdtlsDefinitionResult(
 
   try {
     const retried = await client.sendRequest<LocationResult>(method, requestParams);
-    const retriedPreferred = preferWorkspaceSourceLocations(retried, workspaceRoot);
-    const retriedItems = toLocationArray(retriedPreferred);
-    if (retriedItems.some((item) => isWorkspaceJavaSourceUri(getItemUri(item), workspaceRoot))) {
-      return retriedPreferred;
+    if (implementation && toLocationArray(retried).length) {
+      return mergeImplementations(initialResult, workspaceRoot, retried);
+    }
+    if (toLocationArray(retried).some((item) => isWorkspaceJavaSourceUri(getItemUri(item), workspaceRoot))) {
+      return preferWorkspaceSourceLocations(retried, workspaceRoot);
     }
   } catch {
     // Fall back to the original compiled-artifact result if re-query fails.
