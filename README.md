@@ -11,7 +11,7 @@ Language Server Protocol (LSP) code intelligence and automatic post-edit diagnos
   - `code_actions`, `wait_for_ready`, `status` / `servers`, `restart`
 - **Automatic post-edit diagnostics**: hooks `tool.didExecute` on built-in `Edit`, `Write`, `EditHashline`, and `MultiEdit` calls, syncs the edited file to its LSP server, and appends errors/warnings back to the tool result. Skips waiting during cold start, `initialize`, or background indexing so file edits are never blocked.
 - **Lazy lifecycle, indexing readiness & clean shutdown**: servers start on demand per `(server, workspaceRoot)` with a dedicated `initialize` handshake timeout (`initTimeoutMs`, default `60000` ms). Semantic queries wait briefly (up to `indexingWaitTimeoutMs`, default `30000` ms) while a server is importing/indexing instead of returning false empty results, and return current progress + a retry hint on timeout without killing the background server. Also enforces a shared cross-thread/subagent `jdtls` concurrency cap (default `2`) with LRU idle eviction, avoids idle reaping while indexing, and shuts down cleanly on plugin reload/unload or `app.willQuit`.
-- **Automatic relative-path resolution**: tracks each thread's working directory and injects it into `lsp` and post-edit hooks so relative file paths work without passing `workspace`.
+- **Automatic relative-path resolution**: uses only the calling thread’s directory. If unavailable, supply an absolute `file` or `workspace`; automatic checks skip unresolved relative paths. For nested workspaces, the deepest matching server root wins.
 - **Command palette**: `LSP: Show Server Status` (`alma-lsp.status`) and `LSP: Restart All Servers` (`alma-lsp.restartAll`).
 
 ## Built-in Language Server Presets

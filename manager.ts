@@ -329,39 +329,37 @@ export class LspManager {
     return { state: 'starting', serverId: matched.preset.id };
   }
 
-  findActiveClientForWorkspace(workspaceRoot?: string): ManagedLspClient | null {
+  private matchWorkspace(workspaceRoot: string | undefined, includeStarting: boolean) {
     const resolved = workspaceRoot ? path.resolve(workspaceRoot) : null;
+    let best: { client: ManagedLspClient; promise?: Promise<ManagedLspClient> } | null = null;
+    const matches = (root: string) => {
+      if (!resolved) return !best;
+      if (best && root.length <= best.client.workspaceRoot.length) return false;
+      return resolved === root || resolved.startsWith(root.endsWith(path.sep) ? root : root + path.sep);
+    };
     for (const client of this.clients.values()) {
-      if (!client.isAlive) continue;
-      if (!resolved || client.workspaceRoot === resolved || resolved.startsWith(client.workspaceRoot + path.sep)) {
-        return client;
+      if (client.isAlive && matches(client.workspaceRoot)) best = { client };
+    }
+    if (includeStarting) {
+      for (const entry of this.starting.values()) {
+        if (matches(entry.client.workspaceRoot)) best = entry;
       }
     }
-    if (!resolved) {
-      for (const client of this.clients.values()) {
-        if (client.isAlive) return client;
-      }
-    }
-    return null;
+    return best;
+  }
+
+  findActiveClientForWorkspace(workspaceRoot?: string): ManagedLspClient | null {
+    return this.matchWorkspace(workspaceRoot, false)?.client ?? null;
   }
 
   async findActiveOrStartingClientForWorkspace(workspaceRoot?: string): Promise<ManagedLspClient | null> {
     const generation = this.generation;
     this.assertCurrent(generation);
-    const active = this.findActiveClientForWorkspace(workspaceRoot);
-    if (active) return active;
-
-    const resolved = workspaceRoot ? path.resolve(workspaceRoot) : null;
-    for (const [key, { promise }] of this.starting.entries()) {
-      const sepIdx = key.indexOf('::');
-      const root = sepIdx >= 0 ? key.slice(sepIdx + 2) : '';
-      if (!resolved || root === resolved || resolved.startsWith(root + path.sep)) {
-        const client = await promise;
-        this.assertCurrent(generation);
-        return client;
-      }
-    }
-    return null;
+    const match = this.matchWorkspace(workspaceRoot, true);
+    if (!match?.promise) return match?.client ?? null;
+    const client = await match.promise;
+    this.assertCurrent(generation);
+    return client;
   }
 
   private pruneDeadClients(serverId: string): void {

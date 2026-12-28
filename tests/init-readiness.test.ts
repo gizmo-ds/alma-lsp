@@ -298,6 +298,28 @@ describe('plugin settings and workspace isolation', () => {
     assert.equal(cfg.autoDiagnosticsSeverity, 'warning');
     assert.equal(cfg.initTimeoutMs, 60000);
   });
+
+  it('never borrows another thread’s directory or a stale path for relative tools', async (t) => {
+    const h = createPluginHarness({ injectSystemPrompt: false }, import.meta.dirname);
+    const plugin = await activate(h.context);
+    t.after(() => plugin.dispose());
+    const workspace = path.resolve('project A');
+    const systemPrompt = `WORKING DIRECTORY - Your working directory for this conversation is: ${workspace}.`;
+    await h.emit('chat.system.transform', { threadId: 'A', systemPrompt }, {});
+    const args = { action: 'diagnostics', file: 'relative.ts' };
+    const inject = async (threadId: string) => {
+      const out: any = {};
+      await h.emit('tool.willExecute', { tool: 'plugin--alma-lsp--lsp', args, context: { threadId } }, out);
+      return out.args?.workspace;
+    };
+    assert.equal(await inject('A'), workspace);
+    assert.equal(await inject('B'), undefined);
+    assert.match(await h.getTool().execute(args, { threadId: '' }), /absolute file or workspace/);
+    assert.match(await h.getTool().execute({ action: 'workspace_symbols' }), /absolute file or workspace/);
+    assert.match(await h.getTool().execute({ ...args, workspace }), /File not found: .*project A/);
+    await h.emit('chat.system.transform', { threadId: 'A', systemPrompt: 'No directory' }, {});
+    assert.equal(await inject('A'), undefined);
+  });
 });
 
 describe('initialize timeout, indexing readiness wait, and wait_for_ready', () => {

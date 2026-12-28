@@ -96,17 +96,9 @@ export async function activate(context: any) {
   // so we track per-thread workspace paths from chat.system.transform and inject them via tool.willExecute.
   const threadWorkspaces = new Map<string, string>();
 
-  let lastKnownWorkspace: string | undefined;
-
-  const resolveThreadWorkspace = (ctx?: any): string => {
-    const explicit =
-      ctx?.workspacePath ||
-      ctx?.workingDirectory ||
-      ctx?.cwd ||
-      (ctx?.threadId ? threadWorkspaces.get(ctx.threadId) : undefined) ||
-      context.workspace?.rootPath ||
-      lastKnownWorkspace;
-    return explicit || process.cwd();
+  const resolveThreadWorkspace = (ctx?: any): string | undefined => {
+    const root = ctx?.workspacePath || ctx?.workingDirectory || ctx?.cwd || threadWorkspaces.get(ctx?.threadId);
+    return typeof root === 'string' && path.isAbsolute(root) ? root : undefined;
   };
 
   const lspTool = context.tools.register('lsp', {
@@ -163,7 +155,7 @@ export async function activate(context: any) {
         },
         workspace: {
           type: 'string',
-          description: 'Optional workspace root directory hint.',
+          description: 'Absolute workspace root; required for relative paths if the thread workspace is unknown.',
         },
         include_declaration: {
           type: 'boolean',
@@ -208,7 +200,7 @@ export async function activate(context: any) {
   const willExecuteHook = context.events.on('tool.willExecute', async (input: any, output: any) => {
     try {
       if (!input || !LSP_TOOL_NAMES.has(input.tool)) return;
-      const args = input.args;
+      const args = output.args ?? input.args;
       if (!args || typeof args !== 'object' || args.workspace) return;
       const ws = resolveThreadWorkspace(input.context);
       if (ws) {
@@ -238,6 +230,7 @@ export async function activate(context: any) {
 
       const baseDir = resolveThreadWorkspace(input.context);
 
+      if (!baseDir && !path.isAbsolute(rawPath)) return;
       const absPath = path.resolve(baseDir ?? '', rawPath);
       if (!fs.existsSync(absPath)) return;
 
@@ -276,11 +269,9 @@ export async function activate(context: any) {
   const systemTransformHook = context.events.on('chat.system.transform', async (input: any, output: any) => {
     const base = typeof input?.systemPrompt === 'string' ? input.systemPrompt : '';
     const extractedWs = extractWorkspaceFromSystemPrompt(base);
-    if (extractedWs) {
-      if (typeof input?.threadId === 'string' && input.threadId) {
-        threadWorkspaces.set(input.threadId, extractedWs);
-      }
-      lastKnownWorkspace = extractedWs;
+    if (typeof input?.threadId === 'string' && input.threadId) {
+      if (extractedWs) threadWorkspaces.set(input.threadId, extractedWs);
+      else threadWorkspaces.delete(input.threadId);
     }
 
     const cfg = getConfig();

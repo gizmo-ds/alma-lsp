@@ -99,6 +99,10 @@ export async function executeQuery(
   params: LspToolParams,
   fallbackWorkspace?: string,
 ): Promise<string> {
+  if (fallbackWorkspace && !path.isAbsolute(fallbackWorkspace)) return 'Pass an absolute workspace path.';
+  if (!fallbackWorkspace && (!params.file || !path.isAbsolute(params.file))) {
+    return 'Cannot determine the workspace for this thread. Pass an absolute file or workspace path.';
+  }
   const maxResults = Math.max(1, Math.min(200, params.max_results ?? 50));
   const absFile = params.file ? path.resolve(fallbackWorkspace ?? '', params.file) : undefined;
   if (absFile && !fs.existsSync(absFile)) return `File not found: ${absFile}`;

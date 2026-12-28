@@ -512,7 +512,10 @@ export function findWorkspaceRoot(
   if (gitRoot) return gitRoot;
 
   if (fallbackWorkspace && fs.existsSync(fallbackWorkspace)) {
-    return path.resolve(fallbackWorkspace);
+    const rel = path.relative(fallbackWorkspace, startDir);
+    if (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel)) {
+      return path.resolve(fallbackWorkspace);
+    }
   }
   return startDir;
 }

@@ -191,6 +191,22 @@ describe('LSP manager lifecycle', () => {
     }
   });
 
+  it('prefers the deepest workspace across active and starting clients without matching sibling prefixes', async (t) => {
+    const { manager, a } = await lifecyclePool(t);
+    const root = path.dirname(a);
+    const parent = (await manager.getClientForFile(a))!.client;
+    const [child, nested] = await createWorkspaces(root, ['lib', 'lib/sub'], 'go.mod', 'main.go');
+    const starting = manager.getClientForFile(child);
+    const deeper = manager.getClientForFile(nested);
+    const lookup = manager.findActiveOrStartingClientForWorkspace(path.dirname(nested));
+    assert.equal(manager.findActiveClientForWorkspace(nested), parent);
+    assert.equal(await lookup, (await deeper)!.client);
+    assert.equal(manager.findActiveClientForWorkspace(child), (await starting)!.client);
+    assert.equal(manager.findActiveClientForWorkspace(nested), (await deeper)!.client);
+    assert.equal(await manager.findActiveOrStartingClientForWorkspace(path.join(root, 'library')), parent);
+    assert.equal(await manager.findActiveOrStartingClientForWorkspace(), parent);
+  });
+
   it('blocks stale foreground and background lookups even for uncapped servers', async (t) => {
     const { manager, created, a } = await lifecyclePool(t);
     const goFile = path.join(path.dirname(a), 'main.go');
