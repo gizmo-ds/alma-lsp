@@ -8,7 +8,7 @@ Language Server Protocol (LSP) code intelligence and automatic post-edit diagnos
   - `diagnostics`, `definition`, `type_definition`, `implementation`, `references`, `hover`
   - `document_symbols`, `workspace_symbols`, `incoming_calls`, `outgoing_calls`
   - `rename` (preview by default; `apply: true` writes text edits only within the server workspace)
-  - `code_actions`, `wait_for_ready`, `status` / `servers`, `restart`
+  - `code_actions`, `wait_for_ready`, `reload_project` (Java), `status` / `servers`, `restart`
 - **Automatic post-edit diagnostics**: hooks `tool.didExecute` on built-in `Edit`, `Write`, `EditHashline`, and `MultiEdit` calls, syncs the edited file to its LSP server, and appends errors/warnings back to the tool result. Cold starts and indexing skip the wait. A diagnostics timeout is not a clean result: explicit queries report the failure, while automatic checks leave the edit result alone.
 - **Lazy lifecycle, indexing readiness & clean shutdown**: servers start on demand per `(server, workspaceRoot)` with a dedicated `initialize` handshake timeout (`initTimeoutMs`, default `60000` ms). Semantic queries wait briefly (up to `indexingWaitTimeoutMs`, default `30000` ms) while a server is importing/indexing instead of returning false empty results, and return current progress + a retry hint on timeout without killing the background server. Also enforces a shared cross-thread/subagent `jdtls` concurrency cap (default `2`) with LRU idle eviction, avoids idle reaping while indexing, and shuts down cleanly on plugin reload/unload or `app.willQuit`.
 - **Automatic relative-path resolution**: uses only the calling thread’s directory. If unavailable, supply an absolute `file` or `workspace`; automatic checks skip unresolved relative paths. For nested workspaces, the deepest matching server root wins.
@@ -34,6 +34,8 @@ Servers are only started when their binary is found on `PATH` (including `~/.loc
 | `lua-language-server` | `lua-language-server` | `.lua` | `.luarc.json` |
 
 For `jdtls`, `wait_for_ready` and semantic queries wait for `ServiceReady` **and** for all reported progress to finish. `Started (Ready)` can precede another Gradle import phase. If your server only sends `Started`, waits will time out with `waiting for ServiceReady`; check the server version before raising timeouts. Without progress or pending work, such instances can be reclaimed after `idleTimeoutMs`. Implementation queries rank workspace sources first without hiding other implementations.
+
+After build files change or a `SNAPSHOT` dependency is republished, run `reload_project` with any `.java` file in the project. It stops that project's `jdtls`, deletes its cached workspace and imports again; other projects keep running. `restart` is not enough because `jdtls` reuses the cached classpath. A large Gradle project can take a minute, so follow up with `wait_for_ready` if it is still importing. If `servers.jdtls.args` sets its own `-data` directory, the plugin leaves it alone and asks you to clear it.
 
 ## Installation
 

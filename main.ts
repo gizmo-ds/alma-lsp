@@ -7,7 +7,7 @@ import { executeQuery, type LspToolParams } from './query.ts';
 import type { Logger } from './types.ts';
 
 const SYSTEM_PROMPT_HINT =
-  'LSP code intelligence is available via `plugin--alma-lsp--lsp` (diagnostics, definition, references, hover, symbols, call hierarchy, rename, code_actions, wait_for_ready). Prefer it over grep when navigating definitions, references, types, or checking compiler diagnostics.';
+  'LSP code intelligence is available via `plugin--alma-lsp--lsp` (diagnostics, definition, references, hover, symbols, call hierarchy, rename, code_actions, wait_for_ready, reload_project). Prefer it over grep when navigating definitions, references, types, or checking compiler diagnostics.';
 
 const EDIT_TOOL_NAMES = new Set(['Edit', 'Write', 'EditHashline', 'MultiEdit']);
 const LSP_TOOL_NAMES = new Set(['plugin--alma-lsp--lsp', 'alma-lsp.lsp', 'lsp']);
@@ -103,7 +103,7 @@ export async function activate(context: any) {
 
   const lspTool = context.tools.register('lsp', {
     description:
-      'Code intelligence via Language Server Protocol (LSP). Supports diagnostics, definition, type_definition, implementation, references, hover, document_symbols, workspace_symbols, incoming_calls, outgoing_calls, rename (dry-run by default), code_actions, wait_for_ready, status/servers, and restart. Semantic queries wait briefly while a server is importing/indexing instead of returning false empty results. Line and column are 1-based.',
+      'Code intelligence via Language Server Protocol (LSP). Supports diagnostics, definition, type_definition, implementation, references, hover, document_symbols, workspace_symbols, incoming_calls, outgoing_calls, rename (dry-run by default), code_actions, wait_for_ready, reload_project, status/servers, and restart. For Java, use reload_project with a .java file after build files or SNAPSHOT dependencies change: restart keeps the cached classpath. Semantic queries wait briefly while a server is importing/indexing instead of returning false empty results. Line and column are 1-based.',
     parameters: {
       type: 'object',
       properties: {
@@ -123,6 +123,7 @@ export async function activate(context: any) {
             'rename',
             'code_actions',
             'wait_for_ready',
+            'reload_project',
             'status',
             'servers',
             'restart',
@@ -167,7 +168,7 @@ export async function activate(context: any) {
         },
         timeout_ms: {
           type: 'number',
-          description: 'For wait_for_ready: bounded max wait time in ms (0-300000; defaults to indexingWaitTimeoutMs).',
+          description: 'For wait_for_ready and reload_project: bounded max wait time in ms (0-300000; defaults to indexingWaitTimeoutMs).',
         },
       },
       required: ['action'],

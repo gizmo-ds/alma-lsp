@@ -1,7 +1,9 @@
+import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { LspClient, type LspClientOptions } from './lsp-client.ts';
 import {
   buildEnrichedPath,
+  buildJdtlsDataDir,
   clearExecutableCache,
   findPresetForFile,
   findWorkspaceRoot,
@@ -535,6 +537,40 @@ export class LspManager {
     });
 
     return handle.promise;
+  }
+
+  /**
+   * Stop the jdtls instance for a file's project and delete its cache, so the next start imports from scratch.
+   * java/projectConfigurationUpdate is not enough: jdtls skips the Gradle sync when no build file changed,
+   * so a republished SNAPSHOT keeps resolving to the old JAR while the update still reports OK.
+   */
+  async resetJdtlsProject(filePath: string, fallbackWorkspace?: string): Promise<void> {
+    const generation = this.generation;
+    this.assertCurrent(generation);
+    const matched = findPresetForFile(filePath, this.getPresets(), this.envPath);
+    if (matched?.preset.id !== 'jdtls') throw new Error('reload_project only supports Java files handled by jdtls.');
+    if (matched.preset.args.includes('-data')) {
+      throw new Error('servers.jdtls.args sets a custom -data directory; clear it yourself, then use restart.');
+    }
+    const root = path.resolve(findWorkspaceRoot(filePath, matched.preset.rootMarkers, fallbackWorkspace));
+    const key = `jdtls::${root}`;
+
+    // New starts need this lock, so none can open the cache while it is being deleted.
+    await this.withServerAdmissionLock('jdtls', async () => {
+      this.assertCurrent(generation);
+      await this.starting.get(key)?.promise.catch(() => undefined);
+      this.assertCurrent(generation);
+      const client = this.clients.get(key);
+      if (client) {
+        this.clients.delete(key);
+        void this.trackStopping('jdtls', client.shutdown());
+      }
+      // Also covers an instance that was already being reaped or evicted.
+      await Promise.all(this.stoppingByServer.get('jdtls') ?? []);
+      this.assertCurrent(generation);
+      await fs.rm(buildJdtlsDataDir(this.storagePath, root), { recursive: true, force: true });
+      this.assertCurrent(generation);
+    });
   }
 
   async restartAll(): Promise<number> {

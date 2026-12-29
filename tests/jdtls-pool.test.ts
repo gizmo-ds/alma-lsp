@@ -1,5 +1,6 @@
 import * as assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -7,7 +8,8 @@ import { describe, it, type TestContext } from 'node:test';
 import type { LspClientOptions } from '../lsp-client.ts';
 import { activate } from '../main.ts';
 import { LspManager, type ManagedLspClient } from '../manager.ts';
-import { buildEnrichedPath, buildJdtlsArgs, parseJvmHeapToMb, resolveExecutable } from '../servers.ts';
+import { executeQuery } from '../query.ts';
+import { buildEnrichedPath, buildJdtlsArgs, buildJdtlsDataDir, parseJvmHeapToMb, resolveExecutable } from '../servers.ts';
 import { readConfig } from '../config.ts';
 import type { PluginConfig, ServerPreset } from '../types.ts';
 
@@ -277,6 +279,44 @@ describe('LSP manager lifecycle', () => {
     assert.equal(start.mock.callCount(), 0);
     assert.equal(created.length, 1);
     assert.deepEqual(manager.getActiveServers(), []);
+  });
+
+  it('reloads one jdtls project from an empty cache only after the old process exits', async (t) => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'alma-lsp-reload-'));
+    const config = makeConfig({ jdtlsMaxInstances: 2, jdtlsPath: process.execPath, goplsPath: process.execPath });
+    const [a, b] = await createWorkspaces(root, ['a', 'b'], 'pom.xml', 'App.java');
+    const cache = (file: string) => path.join(buildJdtlsDataDir(root, path.dirname(file)), 'stale');
+    const events: string[] = [];
+    const manager = new LspManager(() => config, root, silentLogger, (opts) => new FakeClient(opts, {
+      pid: 1,
+      onEvent: (event) => events.push(`${event}:${existsSync(cache(a)) ? 'cached' : 'empty'}`),
+    }));
+    t.after(async () => {
+      await manager.shutdownAll();
+      await fs.rm(root, { recursive: true, force: true });
+    });
+    const other = await manager.getClientForFile(b);
+    await manager.getClientForFile(a);
+    await fs.writeFile(cache(a), '');
+    await fs.writeFile(cache(b), '');
+    events.length = 0;
+
+    const reload = executeQuery(manager, config, { action: 'reload_project', file: a });
+    // A query arriving mid-reload must wait for the new instance instead of reviving the old cache.
+    const query = manager.getClientForFile(a);
+    assert.match(await reload, /is ready/);
+    await query;
+    assert.deepEqual(events, [
+      'stop:begin:a:cached', 'stop:end:a:cached', 'start:begin:a:empty', 'start:end:a:empty',
+    ]);
+    assert.equal(existsSync(cache(b)), true);
+    assert.equal((await manager.getClientForFile(b))!.client, other!.client);
+
+    const go = path.join(root, 'main.go');
+    await fs.writeFile(go, '');
+    assert.match(await executeQuery(manager, config, { action: 'reload_project', file: go }), /only supports Java/);
+    config.servers = { jdtls: { args: ['-data', '/custom'] } };
+    assert.match(await executeQuery(manager, config, { action: 'reload_project', file: a }), /custom -data/);
   });
 
   it('invalidates queued work on restart but still starts lazily and deduplicates new requests', async (t) => {

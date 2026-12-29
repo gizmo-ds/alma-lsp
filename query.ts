@@ -44,6 +44,7 @@ export interface LspToolParams {
     | 'rename'
     | 'code_actions'
     | 'wait_for_ready'
+    | 'reload_project'
     | 'status'
     | 'servers'
     | 'restart';
@@ -110,8 +111,10 @@ export async function executeQuery(
     return `Action '${params.action}' requires a 'file' parameter.`;
   }
 
+  const waitOnly = params.action === 'wait_for_ready' || params.action === 'reload_project';
   let release: (() => void) | undefined;
   try {
+    if (params.action === 'reload_project') await manager.resetJdtlsProject(absFile!, fallbackWorkspace);
     const resolved = absFile ? await manager.getClientForFile(absFile, fallbackWorkspace) : null;
     if (absFile && !resolved) {
       const ext = path.extname(absFile) || '(no extension)';
@@ -123,11 +126,11 @@ export async function executeQuery(
     }
     release = client.acquireLease?.();
     const workspaceRoot = client.workspaceRoot;
-    const timeout = params.action === 'wait_for_ready'
+    const timeout = waitOnly
       ? readBoundedNumber(params.timeout_ms, cfg.indexingWaitTimeoutMs, 0, 300000)
       : cfg.indexingWaitTimeoutMs;
     const ready = await client.waitForReady(timeout);
-    if (params.action === 'wait_for_ready') return formatWaitForReadyResult(client.preset.id, workspaceRoot, ready);
+    if (waitOnly) return formatWaitForReadyResult(client.preset.id, workspaceRoot, ready);
     if (!ready.ready) return formatNotReadyForQuery(params.action, client.preset.id, ready);
 
     if (params.action === 'workspace_symbols') {
@@ -254,8 +257,8 @@ export async function executeQuery(
         return `Unsupported action: ${String(params.action)}`;
     }
   } catch (err) {
-    if (params.action !== 'wait_for_ready' && params.action !== 'diagnostics') throw err;
-    const label = params.action === 'wait_for_ready' ? 'readiness' : 'diagnostics';
+    if (!waitOnly && params.action !== 'diagnostics') throw err;
+    const label = params.action === 'reload_project' ? 'project reload' : waitOnly ? 'readiness' : 'diagnostics';
     return `LSP ${label} failed: ${err instanceof Error ? err.message : String(err)}`;
   } finally {
     release?.();
